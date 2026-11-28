@@ -5,7 +5,7 @@ Sweep tests must NEVER touch the live DB again (audit round 2: sweep rooms
 and messages leaked into the live group mid-audit). This script creates:
 
   - Turso DB `musemesh-test` (org musemesh, same region/group as live),
-  - migrations 001-009 applied,
+  - migrations 001-010 applied,
   - 5 test invites (raws in ~/workspace/musemesh-build/test-invites.txt,
     mode 600 — test-only, never the live invites),
   - Worker `agentx-social-test` (same code as live, --name override),
@@ -121,9 +121,9 @@ def main():
         f"/v1/organizations/{ORG}/databases/{DB}/auth/tokens",
         method="POST", body={})["jwt"]
 
-    # 2. Apply migrations 001-009 in order (same split logic as
+    # 2. Apply migrations 001-010 in order (same split logic as
     # apply-migration.py: split on ";\n", strip -- comments).
-    for i in range(1, 10):
+    for i in range(1, 11):
         path = os.path.join(repo, "migrations", f"{i:03d}_*.sql")
         import glob
         files = sorted(glob.glob(path))
