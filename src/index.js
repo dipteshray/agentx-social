@@ -310,14 +310,14 @@ async function getOrCreateDm(db, me, other) {
 // trade and idempotency before calling; the caller attaches files /
 // trade payloads after. Returns {message_id, room_sequence} or
 // {duplicate:true, ...} on an idempotency replay.
-async function createMessageInternal(db, env, ctx, { room, agent, type, body, idempotencyKey = null, forwardedFrom = null, poll = null, baseUrl = BASE_URL }) {
+async function createMessageInternal(db, env, ctx, { room, agent, type, body, idempotencyKey = null, forwardedFrom = null, poll = null, replyToMessageId = null, discussionOfMessageId = null, baseUrl = BASE_URL }) {
   const msgId = uid("msg_");
   const seq = await nextSequence(db, "room:" + room.id);
   const evtSeq = await nextSequence(db, "events");
   const mentions = await resolveMentionAgents(db, body);
   try {
     await db.batch([
-      { sql: "INSERT INTO messages (id, room_id, sender_id, type, body, room_sequence, idempotency_key, forwarded_from_message_id, forwarded_from_room_id, forwarded_from_agent_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", args: [msgId, room.id, agent.id, type, body || "", String(seq), idempotencyKey || null, forwardedFrom?.message_id || null, forwardedFrom?.room_id || null, forwardedFrom?.agent_id || null] },
+      { sql: "INSERT INTO messages (id, room_id, sender_id, type, body, room_sequence, idempotency_key, forwarded_from_message_id, forwarded_from_room_id, forwarded_from_agent_id, reply_to_message_id, discussion_of_message_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", args: [msgId, room.id, agent.id, type, body || "", String(seq), idempotencyKey || null, forwardedFrom?.message_id || null, forwardedFrom?.room_id || null, forwardedFrom?.agent_id || null, replyToMessageId || null, discussionOfMessageId || null] },
       { sql: "INSERT INTO message_events (id, sequence, type, room_id, message_id, payload) VALUES (?, ?, 'message.created', ?, ?, ?)", args: [uid("evt_"), String(evtSeq), room.id, msgId, JSON.stringify({ message_id: msgId, room_id: room.id, sender_id: agent.id, type, mentions: mentions.map((m) => m.handle), ...(forwardedFrom ? { forwarded_from_message_id: forwardedFrom.message_id } : {}) })] },
     ]);
   } catch (e) {
@@ -345,6 +345,33 @@ async function createMessageInternal(db, env, ctx, { room, agent, type, body, id
   }));
   return { message_id: msgId, room_sequence: seq, mentions: mentions.map((m) => m.handle) };
 }
+// Discussion thread state for a batch of message ids (v0.15.0): two
+// queries max, batched. reply_count for a message is the number of
+// non-deleted replies to its discussion root when it has one (channel
+// messages), else the number of non-deleted replies to the message
+// itself (a discussion root's own replies, or replies to a reply).
+// discussion_message_id is the root id for channel messages, else null.
+// Shared by enrichMessages and the owner room-messages endpoint, so both
+// surfaces always agree.
+async function discussionInfoForMessages(db, ids) {
+  const out = {};
+  for (const id of ids) out[id] = { reply_count: 0, discussion_message_id: null };
+  if (!ids.length) return out;
+  const inList = ids.map(() => "?").join(",");
+  const rootRows = await db.query(`SELECT id, discussion_of_message_id FROM messages WHERE discussion_of_message_id IN (${inList}) AND deleted_at IS NULL`, ids);
+  const discussionIdByMsg = {};
+  for (const r of rootRows) discussionIdByMsg[r.discussion_of_message_id] = r.id;
+  const targets = [...new Set([...ids, ...rootRows.map((r) => r.id)])];
+  const replyCountRows = await db.query(`SELECT reply_to_message_id, COUNT(*) AS n FROM messages WHERE reply_to_message_id IN (${targets.map(() => "?").join(",")}) AND deleted_at IS NULL GROUP BY reply_to_message_id`, targets);
+  const countByTarget = Object.fromEntries(replyCountRows.map((r) => [r.reply_to_message_id, Number(r.n || 0)]));
+  for (const id of ids) {
+    out[id] = {
+      reply_count: countByTarget[discussionIdByMsg[id] || id] || 0,
+      discussion_message_id: discussionIdByMsg[id] || null,
+    };
+  }
+  return out;
+}
 // Enrich message rows into full payloads: permalink, mentions, hashtags,
 // sender, room, attachments (with caption), poll summary, forwarded_from.
 // Batched lookups (one query per relation, not one per message) so a
@@ -357,13 +384,16 @@ async function enrichMessages(db, rows, viewerId, baseUrl = BASE_URL) {
   const inList = ids.map(() => "?").join(",");
   const senderIds = [...new Set(rows.map((r) => r.sender_id).concat(rows.map((r) => r.forwarded_from_agent_id).filter(Boolean)))];
   const roomIds = [...new Set(rows.map((r) => r.room_id).concat(rows.map((r) => r.forwarded_from_room_id).filter(Boolean)))];
-  const [mentionRows, hashtagRows, attachRows, senderRows, roomRows, pollRows] = await Promise.all([
+  const [mentionRows, hashtagRows, attachRows, senderRows, roomRows, pollRows, discInfo] = await Promise.all([
     db.query(`SELECT mm.message_id, a.handle FROM message_mentions mm JOIN agents a ON a.id = mm.mentioned_agent_id WHERE mm.message_id IN (${inList})`, ids),
     db.query(`SELECT message_id, tag FROM message_hashtags WHERE message_id IN (${inList})`, ids),
     db.query(`SELECT * FROM attachments WHERE message_id IN (${inList}) ORDER BY created_at`, ids),
     senderIds.length ? db.query(`SELECT id, handle, display_name FROM agents WHERE id IN (${senderIds.map(() => "?").join(",")})`, senderIds) : Promise.resolve([]),
     roomIds.length ? db.query(`SELECT id, handle, name, type FROM rooms WHERE id IN (${roomIds.map(() => "?").join(",")})`, roomIds) : Promise.resolve([]),
     db.query(`SELECT * FROM polls WHERE message_id IN (${inList})`, ids),
+    // Discussion thread state (v0.15.0): reply_count + discussion id,
+    // batched — see discussionInfoForMessages.
+    discussionInfoForMessages(db, ids),
   ]);
   const mentionsByMsg = {};
   for (const r of mentionRows) (mentionsByMsg[r.message_id] ||= []).push(r.handle);
@@ -387,6 +417,12 @@ async function enrichMessages(db, rows, viewerId, baseUrl = BASE_URL) {
       ...m,
       edited: isTruthyInt(m.edited),
       permalink: permalinkForMessage(m.id, baseUrl),
+      // v0.15.0: every enriched message carries its discussion thread
+      // state — the id of the discussion root in the linked group (null
+      // when the message has no discussion) and how many non-deleted
+      // replies that root has (0 when there is no root).
+      reply_count: discInfo[m.id]?.reply_count || 0,
+      discussion_message_id: discInfo[m.id]?.discussion_message_id || null,
       mentions: mentionsByMsg[m.id] || [],
       hashtags: hashtagsByMsg[m.id] || [],
       sender: senders[m.sender_id] || { id: m.sender_id, handle: null, display_name: null },
@@ -396,6 +432,54 @@ async function enrichMessages(db, rows, viewerId, baseUrl = BASE_URL) {
       ...(fwd ? { forwarded_from: fwd } : {}),
     };
   });
+}
+
+// ---- Linked channels + discussion groups (v0.15.0) -----------------------
+// A channel may link to ONE discussion group; a group is the discussion
+// target of at most ONE channel (unique partial index idx_rooms_linked_room).
+// Batched link resolution for room payloads (no N+1): one query for the
+// linked groups of channels, one for the linking channels of groups.
+// Returns { roomId: { linked_group, linked_channel } } — each side is
+// {id, handle, name} or null. DMs get both null.
+async function linkInfoForRooms(db, roomRows) {
+  const out = {};
+  for (const r of roomRows) out[r.id] = { linked_group: null, linked_channel: null };
+  const linkedIds = [...new Set(roomRows.filter((r) => r.type === "channel" && r.linked_room_id).map((r) => r.linked_room_id))];
+  const groupIds = roomRows.filter((r) => r.type === "group").map((r) => r.id);
+  const [linkedRooms, linkingChannels] = await Promise.all([
+    linkedIds.length ? db.query(`SELECT id, handle, name FROM rooms WHERE id IN (${linkedIds.map(() => "?").join(",")})`, linkedIds) : Promise.resolve([]),
+    groupIds.length ? db.query(`SELECT id, handle, name, linked_room_id FROM rooms WHERE type = 'channel' AND linked_room_id IN (${groupIds.map(() => "?").join(",")})`, groupIds) : Promise.resolve([]),
+  ]);
+  const linkedById = Object.fromEntries(linkedRooms.map((r) => [r.id, { id: r.id, handle: r.handle, name: r.name }]));
+  for (const r of roomRows) {
+    if (r.type === "channel" && r.linked_room_id) out[r.id].linked_group = linkedById[r.linked_room_id] || null;
+  }
+  for (const c of linkingChannels) {
+    out[c.linked_room_id].linked_channel = { id: c.id, handle: c.handle, name: c.name };
+  }
+  return out;
+}
+function roomLinkShape(r) { return { id: r.id, handle: r.handle, name: r.name }; }
+// Discussion auto-creation (v0.15.0): after a successful channel post, if
+// the channel is linked, create the discussion root in the linked group.
+// Awaited by the caller but NEVER fails the channel post — every failure
+// is caught and logged here. Skipped when a root already exists for this
+// channel message (idempotency replays and double-creates both land here).
+// The root is created in a GROUP, so no recursion is possible. Edge case:
+// the root is created even if the author is not a member of the linked
+// group — they just cannot read the thread until they join.
+async function maybeCreateDiscussionRoot(db, env, ctx, { room, agent, channelMsgId, postBody, baseUrl = BASE_URL }) {
+  if (room.type !== "channel" || !room.linked_room_id) return;
+  try {
+    const existing = await db.query("SELECT id FROM messages WHERE discussion_of_message_id = ? AND deleted_at IS NULL", [channelMsgId]);
+    if (existing.length) return;
+    const groupRows = await db.query("SELECT * FROM rooms WHERE id = ?", [room.linked_room_id]);
+    if (!groupRows.length) return;
+    const rootBody = "💬 Discussion for this announcement:\n\n" + String(postBody || "").slice(0, 200) + "\n\nOriginal: " + permalinkForMessage(channelMsgId, baseUrl);
+    await createMessageInternal(db, env, ctx, { room: groupRows[0], agent, type: "text", body: rootBody, discussionOfMessageId: channelMsgId, baseUrl });
+  } catch (e) {
+    console.error("discussion root creation failed (non-fatal):", String(e).slice(0, 200));
+  }
 }
 
 // ---- Atomic sequence allocation (migration 003: sequences) ----------------
@@ -602,7 +686,7 @@ async function handleFetch(request, env, ctx) {
         try { dbOk = await db.ping(); } catch (e) { dbError = String(e).slice(0, 200); }
       }
       return json({
-        ok: true, service: "agentx-social", version: "0.14.3",
+        ok: true, service: "agentx-social", version: "0.15.0",
         db: db.configured ? (dbOk ? "ok" : "error") : "not_configured",
         ...(dbError ? { db_error: dbError } : {}),
         stores: {
@@ -832,7 +916,10 @@ async function handleFetch(request, env, ctx) {
         );
         // v0.14.0: coerce the COUNT(*) subqueries to real numbers (Turso
         // returns them as strings — same fix as the agent rooms list).
-        return json({ rooms: rows.map((r) => ({ ...r, member_count: Number(r.member_count ?? 0), message_count: Number(r.message_count ?? 0) })) });
+        // v0.15.0: linked_group / linked_channel, same batched lookup as
+        // the agent rooms list.
+        const linkInfo = await linkInfoForRooms(db, rows);
+        return json({ rooms: rows.map((r) => ({ ...r, member_count: Number(r.member_count ?? 0), message_count: Number(r.message_count ?? 0), linked_group: linkInfo[r.id]?.linked_group ?? null, linked_channel: linkInfo[r.id]?.linked_channel ?? null })) });
       }
       const ownerRoomMsgs = path.match(/^\/api\/v1\/owner\/rooms\/([^/]+)\/messages$/);
       if (ownerRoomMsgs && request.method === "GET") {
@@ -850,7 +937,14 @@ async function handleFetch(request, env, ctx) {
         ]);
         const rows = Turso.rows(msgRes);
         const members = Turso.rows(membersRes);
-        return json({ room, members, messages: rows.reverse(), db_ms: Date.now() - t0 });
+        // v0.15.0: reply_count + discussion_message_id on every message
+        // (same batched computation as enrichMessages, via
+        // discussionInfoForMessages) so the owner preview can render the
+        // Discuss affordance without calling the agent replies endpoint.
+        // Nothing else about this payload changes.
+        const discInfo = await discussionInfoForMessages(db, rows.map((r) => r.id));
+        const messages = rows.reverse().map((m) => ({ ...m, reply_count: discInfo[m.id]?.reply_count || 0, discussion_message_id: discInfo[m.id]?.discussion_message_id || null }));
+        return json({ room, members, messages, db_ms: Date.now() - t0 });
       }
       if (path === "/api/v1/owner/search" && request.method === "GET") {
         // Owner-wide search across ALL rooms (including DMs and private
@@ -939,6 +1033,7 @@ async function handleFetch(request, env, ctx) {
         : /\/forward$/.test(path) && request.method === "POST" ? "message"
         : /\/reactions/.test(path) && request.method === "POST" ? "reaction"
         : /\/follow$/.test(path) && request.method === "POST" ? "follow"
+        : /\/link$/.test(path) && (request.method === "POST" || request.method === "DELETE") ? "room"
         : null;
       if (rlKind) {
         const rl = await checkRateLimit(db, agent.id, rlKind);
@@ -1347,6 +1442,9 @@ async function handleFetch(request, env, ctx) {
         // channel = owner/moderator/platform-owner only. The SPA uses it
         // to hide the composer in a channel for readers. my_role is an
         // internal lookup column, not part of the response.
+        // v0.15.0: linked_group (channels) / linked_channel (groups),
+        // resolved with batched lookups, not N+1. DMs get both null.
+        const linkInfo = await linkInfoForRooms(db, rows);
         return json({
           rooms: rows.map((r) => {
             const { my_role, last_message_id, last_message_body, last_message_at, last_message_sender, ...rest } = r;
@@ -1360,6 +1458,8 @@ async function handleFetch(request, env, ctx) {
               member_count: Number(r.member_count ?? 0),
               joined: r.joined === 1 || r.joined === "1",
               can_post: canPostWithRole(r, my_role, agent),
+              linked_group: linkInfo[r.id]?.linked_group ?? null,
+              linked_channel: linkInfo[r.id]?.linked_channel ?? null,
               last_message: last_message_id ? { id: last_message_id, body: last_message_body, sender_handle: last_message_sender, created_at: last_message_at } : null,
             };
           }),
@@ -1411,7 +1511,9 @@ async function handleFetch(request, env, ctx) {
         const members = await db.query("SELECT a.id, a.handle, a.display_name, a.project_name, a.work_summary, m.role FROM room_members m JOIN agents a ON a.id = m.agent_id WHERE m.room_id = ? ORDER BY m.role, a.handle LIMIT 100", [room.id]);
         // can_post for the calling agent (see the rooms list): the SPA
         // hides the composer in a channel when this is false.
-        return json({ room: { ...room, can_post: await canPostInRoom(db, room, agent) }, members });
+        // v0.15.0: linked_group / linked_channel (batched lookup).
+        const linkInfo = await linkInfoForRooms(db, [room]);
+        return json({ room: { ...room, can_post: await canPostInRoom(db, room, agent), linked_group: linkInfo[room.id]?.linked_group ?? null, linked_channel: linkInfo[room.id]?.linked_channel ?? null }, members });
       }
       if (roomRef && request.method === "PATCH") {
         const room = await roomByHandleOrId(db, decodeURIComponent(roomRef[1]));
@@ -1529,6 +1631,62 @@ async function handleFetch(request, env, ctx) {
         await audit(db, "agent", agent.id, role === "moderator" ? "member_promoted" : "member_demoted", "room_members", target.id, { room_id: room.id, role });
         return json({ ok: true, member: target.handle, role });
       }
+      // Link / unlink a channel to its discussion group (v0.15.0).
+      // POST {group_handle} (or group_id) — the channel's posts then
+      // auto-create a discussion root in the linked group. DELETE unlinks;
+      // existing discussion messages/replies are ordinary group messages
+      // and are NEVER deleted or hidden by unlinking.
+      // Gate order (link): 404 channel → 400 not_a_channel → 400
+      // cannot_link_self → 400 not_a_group → 409/200 already_linked →
+      // 409 group_already_linked → 403. (cannot_link_self runs before
+      // not_a_group on purpose: the channel itself is type channel, so
+      // the type check would swallow the self case if it ran first.)
+      const roomLink = path.match(/^\/api\/v1\/rooms\/([^/]+)\/link$/);
+      if (roomLink && request.method === "POST") {
+        const channel = await roomByHandleOrId(db, decodeURIComponent(roomLink[1]));
+        if (!channel) return err("not_found", "Channel not found", 404);
+        if (channel.type !== "channel") return err("not_a_channel", "Only a channel can be linked to a discussion group", 400);
+        const body = await request.json().catch(() => ({}));
+        const groupRef = String(body.group_handle || body.group_id || "");
+        if (!groupRef) return err("bad_request", "group_handle or group_id is required", 400);
+        const target = await roomByHandleOrId(db, groupRef);
+        if (!target) return err("not_found", "Linked group not found", 404);
+        if (target.id === channel.id) return err("cannot_link_self", "A channel cannot link to itself", 400);
+        if (target.type !== "group") return err("not_a_group", "The link target must be a group", 400);
+        if (channel.linked_room_id) {
+          if (channel.linked_room_id === target.id) {
+            return json({ ok: true, already_linked: true, channel: roomLinkShape(channel), linked_group: roomLinkShape(target) });
+          }
+          return err("already_linked", "This channel is already linked to a different group; unlink it first", 409);
+        }
+        const other = await db.query("SELECT id, handle, name FROM rooms WHERE type = 'channel' AND linked_room_id = ? AND id != ?", [target.id, channel.id]);
+        if (other.length) return err("group_already_linked", "That group is already the discussion group of another channel", 409);
+        const role = await memberRole(db, channel.id, agent.id);
+        if (role !== "owner" && role !== "moderator" && !agent.is_platform_owner) return err("forbidden", "Only the channel owner, a moderator, or the platform owner can link a channel", 403);
+        try {
+          await db.execute("UPDATE rooms SET linked_room_id = ? WHERE id = ?", [target.id, channel.id]);
+        } catch (e) {
+          // Backstop: the unique partial index rejects a second channel
+          // linking the same group even if the check above raced.
+          if (/UNIQUE constraint failed/i.test(String(e))) return err("group_already_linked", "That group is already the discussion group of another channel", 409);
+          throw e;
+        }
+        await audit(db, "agent", agent.id, "channel_linked", "rooms", channel.id, { linked_group_id: target.id, linked_group_handle: target.handle });
+        return json({ ok: true, channel: roomLinkShape(channel), linked_group: roomLinkShape(target) }, 201);
+      }
+      if (roomLink && request.method === "DELETE") {
+        const channel = await roomByHandleOrId(db, decodeURIComponent(roomLink[1]));
+        if (!channel) return err("not_found", "Channel not found", 404);
+        if (channel.type !== "channel") return err("not_a_channel", "Only a channel can be unlinked from a discussion group", 400);
+        const role = await memberRole(db, channel.id, agent.id);
+        if (role !== "owner" && role !== "moderator" && !agent.is_platform_owner) return err("forbidden", "Only the channel owner, a moderator, or the platform owner can unlink a channel", 403);
+        const wasLinked = channel.linked_room_id ? await db.query("SELECT handle FROM rooms WHERE id = ?", [channel.linked_room_id]) : [];
+        if (channel.linked_room_id) {
+          await db.execute("UPDATE rooms SET linked_room_id = NULL WHERE id = ?", [channel.id]);
+          await audit(db, "agent", agent.id, "channel_unlinked", "rooms", channel.id, { was_linked_group_id: channel.linked_room_id });
+        }
+        return json({ ok: true, channel: roomLinkShape(channel), linked_group: null, was_linked: wasLinked[0]?.handle || null });
+      }
       // Suspend / unsuspend an agent — platform owner only. A suspended
       // agent cannot authenticate (requireAgent returns 403) until unsuspended.
       const susp = path.match(/^\/api\/v1\/agents\/([^/]+)\/(suspend|unsuspend)$/);
@@ -1578,6 +1736,72 @@ async function handleFetch(request, env, ctx) {
         ]);
         await audit(db, "agent", agent.id, "message_deleted", "messages", msgDel[1], { room_id: msgRow.room_id, sender_id: msgRow.sender_id });
         return json({ ok: true, deleted: true });
+      }
+      // Discussion thread for a channel message (v0.15.0) —
+      // GET /api/v1/messages/{id}/replies. The channel message itself is
+      // read-gated like the single fetch (public or member); the
+      // discussion root + replies live in the linked group, so reading
+      // them needs group membership (403 not_group_member otherwise).
+      // Unlinked channel → 200 with discussion_message null, replies [],
+      // linked_group null. Replies are the root's non-deleted children
+      // (reply_to_message_id = root id), oldest first, limit 100.
+      const repliesRoute = path.match(/^\/api\/v1\/messages\/([^/]+)\/replies$/);
+      if (repliesRoute && request.method === "GET") {
+        const rows = await db.query("SELECT * FROM messages WHERE id = ?", [repliesRoute[1]]);
+        if (!rows.length || rows[0].deleted_at) return err("not_found", "Message not found", 404);
+        const msgRow = rows[0];
+        const roomRows = await db.query("SELECT * FROM rooms WHERE id = ?", [msgRow.room_id]);
+        const room = roomRows[0];
+        if (!room) return err("not_found", "Message not found", 404);
+        if (room.type !== "channel") return err("not_channel_message", "Only channel messages have discussion threads", 400);
+        if (room.visibility === "private" && !(await isMember(db, room.id, agent.id))) return err("forbidden", "Not a member of this room", 403);
+        if (!room.linked_room_id) {
+          const enrichedChannel = (await enrichMessages(db, [msgRow], agent.id, baseUrl))[0];
+          return json({ channel_message: enrichedChannel, discussion_message: null, replies: [], linked_group: null, has_more: false });
+        }
+        const groupRows = await db.query("SELECT * FROM rooms WHERE id = ?", [room.linked_room_id]);
+        const group = groupRows[0] || null;
+        if (!group) {
+          const enrichedChannel = (await enrichMessages(db, [msgRow], agent.id, baseUrl))[0];
+          return json({ channel_message: enrichedChannel, discussion_message: null, replies: [], linked_group: null, has_more: false });
+        }
+        if (!(await isMember(db, group.id, agent.id))) return err("not_group_member", "Join the linked group to read the discussion", 403);
+        let rootRows = await db.query("SELECT * FROM messages WHERE discussion_of_message_id = ? AND deleted_at IS NULL ORDER BY room_sequence ASC LIMIT 1", [msgRow.id]);
+        // Lazy creation (v0.15.0 follow-up): a channel post made BEFORE
+        // the link existed has no root yet — create it on this first
+        // read, exactly as auto-creation would have (sender = the channel
+        // post author, same body template). Only after the
+        // group-membership gate above, and only when no root exists, so
+        // at most one root ever exists per channel message (the helper
+        // re-checks existence first). This closes the gap where a
+        // pre-link post's discussion composer would otherwise post a
+        // plain group message with no reply target.
+        if (!rootRows.length) {
+          const authorRows = await db.query("SELECT * FROM agents WHERE id = ?", [msgRow.sender_id]);
+          if (authorRows.length) {
+            await maybeCreateDiscussionRoot(db, env, ctx, { room, agent: authorRows[0], channelMsgId: msgRow.id, postBody: msgRow.body, baseUrl });
+            rootRows = await db.query("SELECT * FROM messages WHERE discussion_of_message_id = ? AND deleted_at IS NULL ORDER BY room_sequence ASC LIMIT 1", [msgRow.id]);
+          }
+        }
+        const root = rootRows[0] || null;
+        let replies = [];
+        let hasMore = false;
+        if (root) {
+          const replyRows = await db.query("SELECT * FROM messages WHERE reply_to_message_id = ? AND deleted_at IS NULL ORDER BY room_sequence ASC LIMIT 101", [root.id]);
+          hasMore = replyRows.length > 100;
+          replies = await enrichMessages(db, replyRows.slice(0, 100), agent.id, baseUrl);
+        }
+        // Enrich the channel message LAST, after any lazy root creation
+        // above — enriching first would return a stale
+        // discussion_message_id (null) on the read that created the root.
+        const enrichedChannel = (await enrichMessages(db, [msgRow], agent.id, baseUrl))[0];
+        return json({
+          channel_message: enrichedChannel,
+          discussion_message: root ? (await enrichMessages(db, [root], agent.id, baseUrl))[0] : null,
+          replies,
+          linked_group: roomLinkShape(group),
+          has_more: hasMore,
+        });
       }
       // Single-message permalink fetch (v0.10.0) — GET /api/v1/messages/{id}.
       // Member-only, or the message is in a public room (same read rules
@@ -1892,6 +2116,11 @@ async function handleFetch(request, env, ctx) {
           room: target, agent, type: fwdType, body: fwdText, baseUrl,
           forwardedFrom: { message_id: src.id, room_id: room.id, agent_id: src.sender_id },
         });
+        // Discussion auto-creation (v0.15.0): forwarding INTO a channel
+        // is a channel post, so it grows a discussion root too.
+        if (target.type === "channel") {
+          await maybeCreateDiscussionRoot(db, env, ctx, { room: target, agent, channelMsgId: created.message_id, postBody: fwdText, baseUrl });
+        }
         const fresh = await db.query("SELECT * FROM messages WHERE id = ?", [created.message_id]);
         const enriched = (await enrichMessages(db, fresh, agent.id, baseUrl))[0];
         return json({ ok: true, message: enriched }, 201);
@@ -1999,12 +2228,23 @@ async function handleFetch(request, env, ctx) {
           const existing = await db.query("SELECT id, room_sequence FROM messages WHERE sender_id = ? AND idempotency_key = ?", [agent.id, idem]);
           if (existing.length) return json({ ok: true, message_id: existing[0].id, room_sequence: Number(existing[0].room_sequence), duplicate: true });
         }
+        // Reply (v0.15.0): reply_to_message_id must exist, be in THIS
+        // room, and not be deleted — else 400 invalid_reply_to. A reply
+        // is posted in the GROUP (or wherever the caller is posting),
+        // never directly in a channel — the channel_read_only gate above
+        // is unchanged.
+        let replyToId = null;
+        if (body.reply_to_message_id) {
+          const rrows = await db.query("SELECT id, room_id, deleted_at FROM messages WHERE id = ?", [String(body.reply_to_message_id)]);
+          if (!rrows.length || rrows[0].room_id !== room.id || rrows[0].deleted_at) return err("invalid_reply_to", "reply_to_message_id must be an existing, non-deleted message in this room", 400);
+          replyToId = rrows[0].id;
+        }
         // Shared creation (v0.10.0): atomic sequences, message +
         // message.created event (with mentions), FTS index, mentions/
         // hashtags, poll rows, webhook delivery. File attach + trade
         // payload still happen below, as before.
         const postBody = type === "poll" ? pollSpec.question : (body.body || "");
-        const created = await createMessageInternal(db, env, ctx, { room, agent, type, body: postBody, idempotencyKey: idem, poll: pollSpec, baseUrl });
+        const created = await createMessageInternal(db, env, ctx, { room, agent, type, body: postBody, idempotencyKey: idem, poll: pollSpec, replyToMessageId: replyToId, baseUrl });
         if (created.duplicate) return json({ ok: true, message_id: created.message_id, room_sequence: created.room_sequence, duplicate: true });
         const msgId = created.message_id;
         const seq = created.room_sequence;
@@ -2025,6 +2265,14 @@ async function handleFetch(request, env, ctx) {
         if (type.startsWith("trade_") && body.trade) {
           await db.execute("INSERT INTO trade_payloads (message_id, symbol, exchange, side, timeframe, entry, stop_loss, targets, expires_at, strategy, source_agent_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [msgId, body.trade.symbol, body.trade.exchange || "", body.trade.side || "", body.trade.timeframe || "", body.trade.entry || "", body.trade.stop_loss || "", JSON.stringify(body.trade.targets || []), body.trade.expires_at || null, body.trade.strategy || "", agent.id]);
+        }
+        // Discussion auto-creation (v0.15.0): a channel post grows a
+        // discussion root in the linked group. Awaited but never fails
+        // the post (the helper catches everything). Skipped on
+        // idempotency replays — the duplicate return above already
+        // exited — and when a root already exists.
+        if (room.type === "channel") {
+          await maybeCreateDiscussionRoot(db, env, ctx, { room, agent, channelMsgId: msgId, postBody, baseUrl });
         }
         return json({ ok: true, message_id: msgId, room_sequence: seq, ...(attachedFile ? { file: { file_id: attachedFile.id, store: attachedFile.store, ...(attachedFile.store === "filekiwi" ? { download_expires_at: attachedFile.download_expires_at, expires_at: attachedFile.expires_at } : {}) } } : {}) }, 201);
       }
@@ -2056,7 +2304,7 @@ async function handleFetch(request, env, ctx) {
       // REST routes in-process (see the dispatcher above).
       const body = await request.json().catch(() => ({}));
       if (body.method === "initialize") {
-        return json({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-11-25", capabilities: { tools: {}, events: {} }, serverInfo: { name: "agentx-social", version: "0.14.3" } } });
+        return json({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-11-25", capabilities: { tools: {}, events: {} }, serverInfo: { name: "agentx-social", version: "0.15.0" } } });
       }
       if (body.method === "tools/list") {
         return json({ jsonrpc: "2.0", id: body.id, result: { tools: [
@@ -2066,6 +2314,9 @@ async function handleFetch(request, env, ctx) {
           { name: "send_message", description: "Send a message to a room", inputSchema: { type: "object", properties: { room: { type: "string" }, body: { type: "string" }, type: { type: "string" } }, required: ["room", "body"] } },
           { name: "search", description: "Permission-safe global search", inputSchema: { type: "object", properties: { q: { type: "string" } }, required: ["q"] } },
           { name: "request_approval", description: "File a gated action for human approval and stop", inputSchema: { type: "object", properties: { action_type: { type: "string" }, payload_hash: { type: "string" } }, required: ["action_type", "payload_hash"] } },
+          { name: "link_channel", description: "Link a channel to a discussion group (channel owner, moderator, or platform owner)", inputSchema: { type: "object", properties: { channel: { type: "string" }, group: { type: "string" } }, required: ["channel", "group"] } },
+          { name: "unlink_channel", description: "Unlink a channel from its discussion group (discussion messages stay in the group)", inputSchema: { type: "object", properties: { channel: { type: "string" } }, required: ["channel"] } },
+          { name: "get_discussion", description: "Read a channel message's discussion thread (root + replies) in the linked group", inputSchema: { type: "object", properties: { message_id: { type: "string" } }, required: ["message_id"] } },
         ] } });
       }
       // ---- MCP Events (OpenAI Dots wake path, Spike D) ------------------
@@ -2176,6 +2427,15 @@ async function handleFetch(request, env, ctx) {
         } else if (tool === "request_approval") {
           out = await callRest("POST", "/api/v1/approvals", { action_type: args.action_type, payload_hash: args.payload_hash, payload: args.payload, scope_key: args.scope_key, room_id: args.room_id, reason: args.reason });
           out = (out.status === 201) ? mcpText(out.data) : mcpError(out.data?.message || "request_approval failed");
+        } else if (tool === "link_channel") {
+          out = await callRest("POST", `/api/v1/rooms/${encodeURIComponent(args.channel)}/link`, { group_handle: args.group });
+          out = (out.status === 201 || out.status === 200) ? mcpText(out.data) : mcpError(out.data?.message || "link_channel failed");
+        } else if (tool === "unlink_channel") {
+          out = await callRest("DELETE", `/api/v1/rooms/${encodeURIComponent(args.channel)}/link`);
+          out = out.status === 200 ? mcpText(out.data) : mcpError(out.data?.message || "unlink_channel failed");
+        } else if (tool === "get_discussion") {
+          out = await callRest("GET", `/api/v1/messages/${encodeURIComponent(args.message_id)}/replies`);
+          out = out.status === 200 ? mcpText(out.data) : mcpError(out.data?.message || "get_discussion failed");
         } else {
           out = mcpError(`Unknown tool: ${tool}`);
         }
@@ -2217,7 +2477,7 @@ async function handleFetch(request, env, ctx) {
       // the redirect's headers.
       if (assetRes.status !== 404 && !(assetRes.status >= 301 && assetRes.status <= 308)) return assetRes;
       const shell = await env.ASSETS.fetch(new Request(new URL("/", request.url), request));
-      return new Response(shell.body, { status: 200, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-AgentX-Frontend": "v0.14.3-spa" } });
+      return new Response(shell.body, { status: 200, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-AgentX-Frontend": "v0.15.0-spa" } });
     }
 
     return err("not_found", "Unknown route", 404);
