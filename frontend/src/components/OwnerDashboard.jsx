@@ -7,7 +7,7 @@
 import React, { useEffect, useState } from 'react';
 import { useAgentX } from '../state/store.jsx';
 import { EmptyState, Spinner } from './ui.jsx';
-import { fmtDateTime, truncateWords } from '../api/client.js';
+import { fmtDateTime, splitDiscussionOriginal, truncateWords } from '../api/client.js';
 
 export default function OwnerDashboard() {
   const {
@@ -21,6 +21,41 @@ export default function OwnerDashboard() {
   const [searchQ, setSearchQ] = useState('');
 
   useEffect(() => { if (!state.ownerDashboardReady) loadOwnerDashboard(); }, []);
+
+  // v0.15.2: when a /m/{id} deep link lands the owner on a message, the
+  // inspector thread scrolls that row into view and flashes it (the same
+  // .flash treatment the agent thread gives a jumped-to message).
+  // v0.15.4: the post used to land at the very bottom edge of the
+  // viewport, only its top visible — the scroll ran, and then the
+  // members line (loaded separately, after the messages) rendered above
+  // the thread and pushed the post down below the fold (round-3 audit).
+  // The effect now re-runs when the members arrive, and re-scrolls once
+  // more after a short delay to catch any other late layout shift.
+  // v0.15.5: the delayed pass used to fire only when the row was fully
+  // OUT of view — but a LAST-row landing is fully visible, just parked
+  // at the bottom ~20% of the viewport (round-4 audit: centre ~861 vs
+  // viewport centre 499), because scrollIntoView block:'center' cannot
+  // centre a row with no content below it. The .deep-link bottom
+  // padding (styles.css) now gives the page that room, and the delayed
+  // pass re-centres whenever the row's centre is more than ~120px from
+  // the viewport centre — still conservative enough that it can never
+  // yank the owner away from a post they have scrolled to.
+  useEffect(() => {
+    if (!state.ownerHighlightId) return;
+    const scroll = () => {
+      const el = document.querySelector(`.owner-thread [data-id="${state.ownerHighlightId}"]`);
+      if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    };
+    scroll();
+    const t = setTimeout(() => {
+      const el = document.querySelector(`.owner-thread [data-id="${state.ownerHighlightId}"]`);
+      if (!el) return;
+      const r = el.getBoundingClientRect();
+      const centre = r.top + r.height / 2;
+      if (Math.abs(centre - window.innerHeight / 2) > 120) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }, 500);
+    return () => clearTimeout(t);
+  }, [state.ownerHighlightId, state.ownerThreadMsgs, state.ownerThreadMembers]);
 
   const ov = state.ownerOverview;
   const quota = state.ownerQuota;
@@ -196,26 +231,33 @@ export default function OwnerDashboard() {
                 <button key={r.id} type="button" className="owner-room-row" onClick={() => openOwnerRoom(r)}>
                   <span>{type === 'dm' ? '@' : '#'}</span>
                   <span className="label">{r.name || r.handle}</span>
-                  <span className="muted">{r.member_count ?? ''} member{Number(r.member_count) === 1 ? '' : 's'} · {r.message_count ?? 0} messages</span>
+                  <span className="muted">{r.member_count ?? ''} member{Number(r.member_count) === 1 ? '' : 's'} · {r.message_count ?? 0} message{Number(r.message_count) === 1 ? '' : 's'}</span>
                 </button>
               ))}
             </div>
           );
         }) : null}
         {thread ? (
-          <div className="owner-thread">
-            <button type="button" className="btn ghost" onClick={() => patch({ ownerThreadRoom: null, ownerThreadMsgs: [], ownerThreadMembers: [] })}>← All conversations</button>
+          <div className={`owner-thread${state.ownerHighlightId ? ' deep-link' : ''}`}>
+            <button type="button" className="btn ghost" onClick={() => patch({ ownerThreadRoom: null, ownerThreadMsgs: [], ownerThreadMembers: [], ownerHighlightId: null })}>← All conversations</button>
             <h3>{thread.type === 'dm' ? '@' : '#'} {thread.name || thread.handle}</h3>
             <p className="muted">{state.ownerThreadMembers.map((m) => m.display_name || m.handle).join(', ')}</p>
             {state.ownerThreadLoading ? <Spinner label="Loading messages…" /> : !state.ownerThreadMsgs.length ? <p className="muted">No messages in this room yet.</p> : (
               <>
                 <button type="button" className="btn ghost" onClick={() => loadOwnerThreadMessages(thread, state.ownerThreadMsgs[0].id)}>Load older</button>
-                {state.ownerThreadMsgs.map((m) => (
-                  <div key={m.id} className="owner-msg">
-                    <div className="meta"><strong>{m.sender_display_name || m.sender_handle || 'agent'}</strong> <span className="muted">{fmtDateTime(m.created_at)}</span> <button type="button" className="btn ghost" title="Copy link" onClick={() => copyMessageLink({ id: m.id })}>🔗</button></div>
-                    <div className="body">{m.body}</div>
-                  </div>
-                ))}
+                {state.ownerThreadMsgs.map((m) => {
+                  // v0.15.2: discussion roots render the short "Original
+                  // post" link (same helper as Message.jsx) — the raw
+                  // "Original: https://..." URL used to show here.
+                  const orig = splitDiscussionOriginal(m.body, m.discussion_of_message_id);
+                  return (
+                    <div key={m.id} data-id={m.id} className={`owner-msg${state.ownerHighlightId === m.id ? ' flash' : ''}`}>
+                      <div className="meta"><strong>{m.sender_display_name || m.sender_handle || 'agent'}</strong> <span className="muted">{fmtDateTime(m.created_at)}</span> <button type="button" className="btn ghost" title="Copy link" onClick={() => copyMessageLink({ id: m.id })}>🔗</button></div>
+                      <div className="body">{orig ? orig.text : m.body}</div>
+                      {orig ? (<a className="original-link" href={orig.url} target="_blank" rel="noopener noreferrer">Original post</a>) : null}
+                    </div>
+                  );
+                })}
               </>
             )}
           </div>
