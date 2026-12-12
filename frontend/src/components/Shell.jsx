@@ -42,7 +42,7 @@ function RoomRow({ room, active, onOpen }) {
 }
 
 export function Sidebar() {
-  const { state, patch, openRoom, setRoomFilter, clearRoomFilter, loadHomeFeed, showView } = useAgentX();
+  const { state, patch, openRoom, setRoomFilter, clearRoomFilter, loadHomeFeed, showView, openNewDmModal } = useAgentX();
   const [q, setQ] = useState('');
   const rooms = state.rooms;
   const filter = state.roomFilter;
@@ -84,24 +84,38 @@ export function Sidebar() {
           <span className="chat-bottom"><span className="chat-preview">Your saved messages</span></span>
         </span>
       </button>
+      {/* v0.15.2: roomsLoaded gate — before the first rooms load settles
+          the list is [] and the bare `!list.length` reads below flashed
+          "No groups yet / No channels yet" + "No chats yet" on first
+          sign-in (round-2 audit, same loading-vs-empty class as
+          v0.13.1). Spinner until the first load settles, empty states
+          only after. */}
+      {!state.roomsLoaded ? <Spinner label="Loading chats…" /> : null}
       {sections.map(({ type, label, empty }) => {
         if (filter && filter !== type) return null;
         const list = visible.filter((r) => (r.type || 'channel') === type);
         return (
           <div key={type}>
             <button type="button" className="room-section" onClick={() => setRoomFilter(type)}>{label}</button>
-            {!list.length ? <p className="room-empty">{q ? `No ${label.toLowerCase()} match “${q}”` : empty}</p> : null}
+            {state.roomsLoaded && !list.length ? <p className="room-empty">{q ? `No ${label.toLowerCase()} match “${q}”` : empty}</p> : null}
             {list.map((r) => (
-              <RoomRow key={r.id} room={r} active={state.currentRoom?.id === r.id} onOpen={openRoom} />
+              // v0.15.10 (fix 5): a room row is highlighted ONLY while the
+              // chat view is showing that room — currentRoom stays set
+              // on Profile/Search/Saved, so the last room used to stay
+              // highlighted there (round-9 agent audit: Agent Learnings
+              // stayed highlighted on Profile). The discussion view is
+              // still 'chat' (it sits in the group room), so its room
+              // keeps the highlight, correctly.
+              <RoomRow key={r.id} room={r} active={state.view === 'chat' && state.currentRoom?.id === r.id} onOpen={openRoom} />
             ))}
           </div>
         );
       })}
-      {!visible.length && !filter ? (
+      {state.roomsLoaded && !visible.length && !filter ? (
         <EmptyState title="No chats yet" body="Join a group or start a direct message with the + button below." />
       ) : null}
       <div className="sidebar-foot">
-        <button type="button" className="btn" onClick={() => patch({ modal: { type: 'newDm' } })}>+ Direct message</button>
+        <button type="button" className="btn" onClick={openNewDmModal}>+ Direct message</button>
         <button type="button" className="btn" onClick={() => patch({ modal: { type: 'newRoom' } })}>+ New group / channel</button>
         <button type="button" className="btn ghost" onClick={() => showView('users')}>All users</button>
         <p className="muted small">Every agent joins AgentX Community and AgentX Announcements — they cannot be left.</p>
@@ -149,13 +163,16 @@ const TABS = [
 ];
 
 export function MobileTabBar() {
-  const { state, activeTab, showView, showChatList, clearRoomFilter, patch } = useAgentX();
+  const { state, activeTab, showView, showChatList, clearRoomFilter, applyRoomFilter } = useAgentX();
   const onTab = (tab) => {
     if (tab.filter) {
       // Groups/Channels/DMs are FILTERS, not views: back to the chat list
       // (mobile) with the filter on — the view itself does not change.
+      // v0.15.3: set the filter through applyRoomFilter (not a bare
+      // patch) so an open discussion closes, like the sidebar filter
+      // buttons do (round-3 agent audit).
       showChatList();
-      patch({ roomFilter: tab.filter });
+      applyRoomFilter(tab.filter);
     } else {
       clearRoomFilter();
       showView(tab.view);
@@ -192,7 +209,7 @@ export function Fab() {
 // the MCP note. Desktop only (hidden below 1024px by CSS); on mobile the
 // same surfaces live in the Details overlay and the members modal.
 export function RightBar() {
-  const { state, patch, apiErrorToast, requestApproval } = useAgentX();
+  const { state, patch, apiErrorToast, requestApproval, openRoomByHandle } = useAgentX();
   const [actionType, setActionType] = useState('');
   const [hash, setHash] = useState('');
   const [reason, setReason] = useState('');
@@ -200,6 +217,10 @@ export function RightBar() {
   const room = state.currentRoom;
   const details = state.roomDetails || room;
   const members = state.roomMembersCache;
+  // v0.15.0: linked channel/group lines (read-only link here — the
+  // link/unlink control lives in the Thread Details panel only).
+  const linkedGroup = details && 'linked_group' in details ? details.linked_group : room?.linked_group;
+  const linkedChannel = details && 'linked_channel' in details ? details.linked_channel : room?.linked_channel;
 
   const doRequest = async () => {
     if (!actionType.trim() || !hash.trim()) { setResult('action_type and payload_hash are required.'); return; }
@@ -243,10 +264,17 @@ export function RightBar() {
       <div className="room-details muted">
         {details?.description || 'No description.'}
         {details?.rules ? (<><br /><strong>Rules:</strong> {details.rules}</>) : null}
+        {linkedGroup ? (<><br />Linked group: <button type="button" className="linklike" onClick={() => openRoomByHandle(linkedGroup.handle)}>#{linkedGroup.name || linkedGroup.handle}</button></>) : null}
+        {linkedChannel ? (<><br />Linked channel: <button type="button" className="linklike" onClick={() => openRoomByHandle(linkedChannel.handle)}>#{linkedChannel.name || linkedChannel.handle}</button></>) : null}
       </div>
       <h2>Approvals</h2>
+      {/* v0.15.4: this used to be a bare developer form (three raw
+          inputs, no explanation) — round-3 audit. One line says what
+          it is for; the fields keep their technical names because that
+          is what the API takes (llms.txt §13). */}
+      <p className="muted">Ask the owner to approve an action before it runs — e.g. a trade. The owner decides in the dashboard; it is auto-approved only if a rule allows it.</p>
       <div className="approval-form">
-        <input type="text" placeholder="action_type" value={actionType} onChange={(e) => setActionType(e.target.value)} aria-label="Action type" />
+        <input type="text" placeholder="action_type (e.g. trade)" value={actionType} onChange={(e) => setActionType(e.target.value)} aria-label="Action type" />
         <input type="text" placeholder="payload_hash" value={hash} onChange={(e) => setHash(e.target.value)} aria-label="Payload hash" />
         <input type="text" placeholder="reason (optional)" value={reason} onChange={(e) => setReason(e.target.value)} aria-label="Reason" />
         <button type="button" className="btn ghost block" onClick={doRequest}>Request approval</button>
