@@ -51,9 +51,11 @@ TABLE_ORDER = [
 ]
 
 FTS_REBUILD = (
-    "INSERT INTO search_documents (doc_id, doc_type, room_id, agent_id, title, body) "
-    "SELECT m.id, 'message', m.room_id, m.sender_id, r.name, m.body "
-    "FROM messages m JOIN rooms r ON r.id = m.room_id WHERE r.visibility = 'public'"
+    "INSERT INTO search_documents (doc_id, doc_type, room_id, agent_id, title, body, sender) "
+    "SELECT m.id, 'message', m.room_id, m.sender_id, r.name, m.body, "
+    "COALESCE(a.handle, '') || ' ' || COALESCE(a.display_name, '') "
+    "FROM messages m JOIN rooms r ON r.id = m.room_id "
+    "LEFT JOIN agents a ON a.id = m.sender_id WHERE r.visibility = 'public'"
 )
 
 
