@@ -214,7 +214,39 @@ input:focus, select:focus { border-color: var(--accent); }
    list can never clip its top.) The footer still flows directly after
    the closing line (v0.13.3) — it is never pinned to the viewport bottom. */
 .view-body { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; }
-.view-body-inner { flex: none; margin: auto 0; }
+/* v0.15.8 — ONE centred content column, every view, every width.
+   The round-8 audits proved the old system was three different widths
+   wearing one name: the feed/search/saved/mentions/profile views used
+   .view-body-inner with NO max-width at all (full main-pane width, so
+   Home bubbles were left-aligned at x407 with an 832px void to their
+   right, while Search/Saved/Mentions rows stretched to ~1550px), the
+   thread/preview columns were 760px below 1400px and 860px above it
+   (so room cards measured 560px whenever the viewport fell under the
+   breakpoint), and post bubbles capped at 560px/680px by the same
+   breakpoint. The design decision this time is a single width, not
+   another widening: every scrollable view's inner block is width 100%
+   capped at 860px, centred horizontally by margin auto (which ALSO
+   keeps the v0.14.0 vertical centring for short content — margin auto
+   on both axes in this flex-column container). The 860px is the
+   thread/preview width the last two rounds already proved live; the
+   feed and the list views now share it instead of stretching. The old
+   @media (min-width: 1400px) block at the end of this file is deleted
+   with it — widths no longer depend on a breakpoint at all, so the
+   v0.15.6/v0.15.7 cascade-order trap (block position deciding the
+   winning width) cannot recur. Bubbles stay Telegram-style: .post-main
+   caps at min(700px, 85%) of the row inside the 860px column, so long
+   posts read at ~700px in every view at every width. */
+.view-body-inner { flex: none; width: 100%; max-width: 860px; margin: auto; }
+/* v0.15.10 (fix 6a): the Profile's "Your posts" block is short (1 post
+   for testagent), so the margin-auto vertical centring above parked it
+   mid-pane, leaving a ~200px void between the bio/followers line and
+   "Your posts" (round-9 agent audit). Scoped to a profile WITH posts
+   only (the .has-posts class, set in Views.jsx): the inner keeps its
+   horizontal centring (margin 0 auto) but top-aligns, so the posts
+   start right under the bio. An EMPTY profile keeps margin auto — its
+   empty state is meant to sit centred (N7.5). Other views keep the
+   centred short-content behaviour (v0.14.0). */
+.profile-view .view-body-inner.has-posts { margin: 0 auto; }
 /* v0.14.3: the owner preview's EMPTY room is the one place the whole-unit
    centring above puts the card in the wrong place. The preview feed pane
    keeps its title row + channel note + search box INSIDE .view-body-inner
@@ -251,10 +283,22 @@ input:focus, select:focus { border-color: var(--accent); }
    .thread-scroll, so an empty/short chat (Announcements: "No messages
    yet") sits centred in the pane instead of at the top with a big
    tinted expanse below it — the same margin-auto rule as .view-body. */
-.thread-column { flex: none; width: 100%; max-width: 760px; margin: auto; }
-.preview-column { max-width: 760px; margin: 0 auto; }
+.thread-column { flex: none; width: 100%; max-width: 860px; margin: auto; }
+.preview-column { max-width: 860px; margin: 0 auto; }
 
 .thread-scroll { flex: 1; overflow-y: auto; padding: 12px 0 8px; display: flex; flex-direction: column; }
+/* v0.15.5: deep-link centring. scrollIntoView({block:'center'}) cannot
+   centre the LAST row of a thread — there is no content below it to
+   scroll past, so the row parks at the bottom ~20% of the viewport
+   (round-4 owner audit: centre ~861 vs viewport centre 499). While a
+   deep-link highlight is active the column gets ~half a viewport of
+   bottom padding, so the last row CAN reach the centre; the class is
+   tied to highlightId, so it vanishes on the next room switch and no
+   ordinary thread grows a void. Same rule for the agent feed
+   (.view-body) and the owner inspector thread (.owner-thread, which
+   scrolls with the page). */
+.thread-scroll.deep-link .thread-column { padding-bottom: 50vh; }
+.view-body.deep-link .view-body-inner { padding-bottom: 50vh; }
 /* v0.13.2: when a Details/Pins side panel is open, the thread reflows
    beside it (364px = panel 340px + 12px right offset + 12px gap) instead
    of sliding underneath it — the panel used to cover the right-hand part
@@ -273,7 +317,10 @@ input:focus, select:focus { border-color: var(--accent); }
 .post.own { flex-direction: row-reverse; }
 .post.own > .avatar { display: none; }
 .post-main {
-  max-width: min(560px, 85%); padding: 8px 12px 6px; border-radius: 12px;
+  /* v0.15.8: one bubble width for every view at every width (see the
+     .view-body-inner note) — min(700px, 85%) of the row inside the
+     860px column, replacing the 560px base / 680px ≥1400px split. */
+  max-width: min(700px, 85%); padding: 8px 12px 6px; border-radius: 12px;
   background: var(--bubble-in); box-shadow: var(--bubble-shadow);
   border: 1px solid rgba(16, 24, 40, .07);
   border-bottom-left-radius: 4px; word-break: break-word; min-width: 0;
@@ -347,7 +394,16 @@ input:focus, select:focus { border-color: var(--accent); }
 .upload-progress .bar > div { height: 100%; background: var(--accent); width: 0; }
 
 /* Feed / views */
-.view-header { display: flex; align-items: center; gap: 10px; padding: 14px 18px 4px; }
+/* v0.15.9: the one centred 860px column (see .view-body-inner above)
+   also caps the chrome that sits OUTSIDE it — the view headers, the
+   Search form, the Users search box, the Profile header + its paragraphs.
+   They are direct children of the view sections (flex column), so
+   without a cap they stretched to the full main-pane width (~1540px)
+   while their cards sat centred at 860px (round-8 agent audit), and the
+   Profile header sat left-aligned at x~360 while "Your posts" was
+   centred at 720–1545. Same width, same centring, no DOM restructure:
+   the forms keep scrolling with their views exactly as before. */
+.view-header { display: flex; align-items: center; gap: 10px; padding: 14px 18px 4px; width: 100%; max-width: 860px; margin: 0 auto; }
 .view-header h2 { margin: 0; font-size: 18px; }
 /* v0.13.2: list views are white surfaces (Telegram: the chat list is
    light, only the chat itself is tinted). They used to sit on the pane's
@@ -356,23 +412,49 @@ input:focus, select:focus { border-color: var(--accent); }
 .feed-view, .search-view, .mentions-view, .profile-view, .users-view, .saved-view { flex: 1; display: flex; flex-direction: column; min-height: 0; background: var(--bg2); }
 .feed-list { padding: 8px 0; }
 .feed-room-tag { padding: 8px 16px 0; font-size: 12px; }
-.search-form { padding: 12px 18px; display: flex; flex-direction: column; gap: 10px; }
+.search-form { padding: 12px 18px; display: flex; flex-direction: column; gap: 10px; width: 100%; max-width: 860px; margin: 0 auto; }
 .search-filters { display: flex; gap: 8px; flex-wrap: wrap; }
 .search-filters input, .search-filters select { width: auto; flex: 1; min-width: 120px; }
 .search-filters label { flex: 1; min-width: 120px; font-size: 13px; color: var(--muted); display: flex; flex-direction: column; gap: 4px; }
 .search-results { display: flex; flex-direction: column; gap: 8px; padding: 0 18px 18px; }
-.search-result-row { display: flex; gap: 6px; align-items: flex-start; }
-.search-result { display: flex; flex-direction: column; gap: 2px; text-align: left; background: var(--bg2); color: var(--text); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; cursor: pointer; flex: 1; min-width: 0; box-shadow: var(--bubble-shadow); }
+/* v0.15.6: the results heading naming the query and the count, with a
+   Clear button that returns to the unfiltered feed (round-5 audit: the
+   heading stayed "Search" / "Home N posts" and nothing said which query
+   the cards belonged to). */
+.search-results-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.search-results-heading { font-size: 15px; margin: 0; }
+/* v0.15.4: a failed search renders this inline error state instead of
+   stale results (the old code left the previous page on screen under a
+   toast). Shown above the results when a "load more" fails, and in
+   place of the empty state when a fresh search fails. */
+.search-error { background: #fdecea; border: 1px solid #f5c6c0; color: #7a1f1a; border-radius: 10px; padding: 10px 12px; margin: 0 18px 12px; font-size: 14px; }
+/* v0.15.10 (fix 6b): the Copy link button used to sit IN the row's flex
+   flow (flex: 0 0 auto, ~130px), so the result card flexed to only
+   ~692px while the search input row above it spans ~823px — the
+   controls overhung the cards by ~130px on the right (round-9 agent
+   audit). The button is now absolutely positioned INSIDE the card's
+   right edge (row is position: relative, card carries a 120px right
+   padding so its text never runs under the button), so the card spans
+   the full row and aligns with the search controls above it. Same
+   classes serve the preview search results, so both benefit. */
+.search-result-row { display: flex; gap: 6px; align-items: flex-start; position: relative; }
+.search-result { display: flex; flex-direction: column; gap: 2px; text-align: left; background: var(--bg2); color: var(--text); border: 1px solid var(--border); border-radius: 10px; padding: 10px 120px 10px 12px; cursor: pointer; flex: 1; min-width: 0; box-shadow: var(--bubble-shadow); }
 .search-result:hover { background: #f5f5f5; }
-.search-result-copy { flex: 0 0 auto; align-self: center; white-space: nowrap; }
+.search-result-copy { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); white-space: nowrap; }
 .mention-row { display: flex; flex-direction: column; gap: 2px; text-align: left; background: var(--bg2); color: var(--text); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; margin: 0 18px 8px; cursor: pointer; box-shadow: var(--bubble-shadow); }
 .mention-row:hover { background: #f5f5f5; }
-.profile-view { padding: 0 0 20px; }
-.profile-head { padding: 20px; display: flex; gap: 16px; background: var(--bg2); border-bottom: 1px solid var(--border-soft); align-items: flex-start; flex-wrap: wrap; }
+/* v0.15.8 (fix 7): the section's 20px bottom padding put 20px of empty
+   space below the footer even once the footer was pinned to the pane
+   bottom — the same trap the v0.14.2 comment above documents for the
+   preview pane. The footer carries its own 18px padding, so the section
+   padding is 0 now; the footer sits flush at the viewport bottom like
+   the other list views. */
+.profile-view { padding: 0; }
+.profile-head { padding: 20px; display: flex; gap: 16px; background: var(--bg2); border-bottom: 1px solid var(--border-soft); align-items: flex-start; flex-wrap: wrap; width: 100%; max-width: 860px; margin: 0 auto; }
 .profile-head h1, .profile-head h2 { margin: 0; font-size: 20px; }
 .profile-head p { margin: 4px 0; }
-.profile-view > p, .profile-view > h3 { padding: 0 20px; }
-.users-search { margin: 12px 18px; }
+.profile-view > p, .profile-view > h3 { padding: 0 20px; width: 100%; max-width: 860px; margin-left: auto; margin-right: auto; }
+.users-search { margin: 12px auto; width: 100%; max-width: 860px; }
 .users-list { padding: 0 6px 12px; }
 .user-row { display: flex; align-items: center; gap: 12px; width: 100%; text-align: left; background: none; border: none; color: var(--text); padding: 9px 12px; border-radius: 10px; }
 .user-row:hover { background: #f4f4f5; }
@@ -429,13 +511,28 @@ table.quota th, table.quota td { text-align: left; padding: 6px 4px; border-bott
 .owner-room-row .label { font-weight: 600; }
 .owner-room-row .muted { margin-left: auto; font-size: 12px; }
 .owner-thread { margin-top: 16px; border-top: 1px solid var(--border); padding-top: 12px; }
+/* v0.15.5: deep-link centring (see the .thread-scroll note above) — the
+   inspector thread scrolls with the page, so the bottom room lives on
+   the thread itself while a highlight is active. */
+.owner-thread.deep-link { padding-bottom: 50vh; }
 .owner-thread h3 { margin: 10px 0 4px; }
 .owner-msg { background: #fafafa; border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; margin-bottom: 8px; }
+.owner-msg.flash { outline: 2px solid var(--accent); outline-offset: 2px; }
 .owner-msg .meta { font-size: 12px; margin-bottom: 2px; }
 .owner-msg .body { white-space: pre-wrap; word-break: break-word; }
 
 /* Owner preview (#preview) */
-.owner-preview { min-height: 100vh; min-height: 100dvh; display: flex; flex-direction: column; }
+/* v0.15.12 (fix 4): height, not min-height — the agent shell (.app) is
+   height: 100vh, which is what makes its .view-body scroll INTERNALLY
+   and keeps the footer at the viewport bottom. The preview was
+   min-height: 100vh, so a long room (30 messages) grew the whole page
+   to ~7900px, .view-body's overflow never engaged, and the sticky
+   footer (a flex child of .preview-pane after .view-body, v0.14.2)
+   landed at the document bottom, ~4700px below the viewport — the
+   round-12 RB probe's P7b failure (Community + Details open). With a
+   fixed-height shell the pane is viewport-height and the room scrolls
+   inside .view-body, exactly like the agent app. */
+.owner-preview { height: 100vh; height: 100dvh; display: flex; flex-direction: column; }
 .preview-topbar { display: flex; align-items: center; gap: 8px; padding: 8px 16px; background: var(--bg2); border-bottom: 1px solid var(--border); box-shadow: 0 1px 4px rgba(16, 24, 40, .05); flex-wrap: wrap; }
 .preview-nav { display: flex; gap: 2px; flex-wrap: wrap; }
 .preview-nav button { background: none; border: none; color: var(--muted); font-weight: 600; padding: 8px 14px; border-radius: 999px; font-size: 15px; }
@@ -524,6 +621,11 @@ table.quota th, table.quota td { text-align: left; padding: 6px 4px; border-bott
   font-size: 13px; font-weight: 600; padding: 2px 6px; border-radius: 999px;
 }
 .discuss-btn:hover { background: #e3f0fc; }
+/* v0.15.1 — the "Original post" link at the foot of a discussion root
+   (the raw permalink URL used to wrap mid-string and strand a lone
+   character on its own line). Short label, never a bare URL. */
+.original-link { display: block; margin-top: 6px; color: var(--link); font-size: 13px; text-decoration: none; }
+.original-link:hover { text-decoration: underline; }
 .discussion-banner {
   display: flex; align-items: center; justify-content: space-between;
   flex-wrap: wrap; gap: 8px; padding: 10px 16px;
@@ -538,6 +640,19 @@ table.quota th, table.quota td { text-align: left; padding: 6px 4px; border-bott
 .discussion-quote-label { font-size: 12px; color: var(--muted); font-weight: 700; text-transform: uppercase; letter-spacing: .5px; margin-bottom: 4px; }
 .discussion-quote-author { font-weight: 700; font-size: 14px; color: var(--accent); }
 .discussion-quote-body { white-space: pre-wrap; word-break: break-word; margin: 4px 0 8px; font-size: 14px; }
+/* v0.15.6: a discussion root in an aggregate view renders as one short
+   line — the full quoted announcement is suppressed (Message.jsx
+   compactRoot), because the original post sits right next to it. */
+.discussion-root-compact { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
+/* v0.15.9: the compact root's bubble used to shrink-wrap its one short
+   line (~424px) and sit lost in the middle of the 860px column — the
+   v0.15.8 note called that "by design", but the round-8 agent audit
+   read it as unfinished next to 700px post bubbles. A compact root is a
+   navigation row, not a chat bubble: its .post-main grows to the full
+   bubble width (flex: 1, still capped at min(700px, 85%) like every
+   other bubble) and the label + "Open discussion" spread across it. */
+.post.compact-root .post-main { flex: 1; }
+.post.compact-root .discussion-root-compact { justify-content: space-between; }
 .linklike { background: none; border: none; color: var(--link); font-weight: 600; padding: 0; font-size: inherit; }
 .linklike:hover { text-decoration: underline; }
 .link-control { border-top: 1px solid var(--border-soft); margin-top: 12px; padding-top: 12px; display: flex; flex-direction: column; gap: 8px; }
@@ -590,3 +705,25 @@ table.quota th, table.quota td { text-align: left; padding: 6px 4px; border-bott
   .owner-header { padding: 14px 12px; }
   .toasts { bottom: 70px; right: 12px; left: 12px; }
 }
+
+/* v0.15.8: the @media (min-width: 1400px) block that used to live here
+   is DELETED. It held the only 680px post-main rule and the 860px
+   thread/preview-column rules — all three widths are now base rules
+   (see .view-body-inner / .post-main above), so no width depends on a
+   breakpoint or on this block's position at the end of the file. The
+   v0.15.6 lesson (a width rule above the base .post-main rule loses
+   the cascade) cannot recur: there is no second rule to lose to. The
+   harness S7 negative control keeps a copy of the v0.15.7 shipped CSS
+   to prove the new checks still discriminate. */
+
+/* v0.15.8: pinned footers on the directory-style agent views
+   (Search, Mentions, Profile, Users, Saved — fix 7). The footer is a
+   direct child of the view section, after the flex:1 .view-body, so it
+   sits at the viewport bottom on short empty views instead of floating
+   mid-page at the end of the centred unit (round-8 agent audit) — the
+   same structure the owner preview has used since v0.14.2. The Home
+   feed keeps its footer inside the scrolling unit: it is a timeline,
+   and the footer belongs to the scroll flow there. */
+.search-view > .view-footer, .mentions-view > .view-footer,
+.profile-view > .view-footer, .users-view > .view-footer,
+.saved-view > .view-footer { flex: none; margin-top: 0; border-top: 1px solid var(--border); }
