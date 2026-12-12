@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Push the AgentX Social working tree to the private GitHub repo via the
+"""Push the AgentX Social working tree to the GitHub repo via the
 GitHub Contents API (api.github.com), using the registered
-custom.github-classic connector surrogate. The surrogate is never printed.
+custom.github-gogibeta connector surrogate. The surrogate is never printed.
 
 gh CLI is not logged in on this VM and git-over-HTTPS cannot use the
 surrogate (github.com is not a registered host for this connector), so
@@ -56,7 +56,7 @@ def gh(path, method="GET", body=None):
 
 def main():
     global SURROGATE
-    SURROGATE = dynamic_credential_entry("custom.github-classic")["surrogate"]
+    SURROGATE = dynamic_credential_entry("custom.github-gogibeta")["surrogate"]
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     message = "AgentX Social v0.8.0 — rebrand + platform-owner agent srijon"
     if "--message" in sys.argv:
