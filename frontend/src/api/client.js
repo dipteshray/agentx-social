@@ -45,7 +45,19 @@ export function clearToken() {
 
 export function isOwnerSession() {
   try {
-    return sessionStorage.getItem(OWNER_KEY) === '1';
+    if (localStorage.getItem(OWNER_KEY) === '1') return true;
+    // v0.15.3: pre-upgrade sessions stored the flag in sessionStorage
+    // (per-tab), so a /m/{id} link opened in a NEW tab booted with
+    // owner=false and showed the Agent login screen instead of the post
+    // (round-3 owner audit) — the agent token never had this problem
+    // because it lives in localStorage, shared across tabs. Migrate a
+    // sessionStorage flag to localStorage on sight, so the flag survives
+    // new tabs exactly like the agent token does.
+    if (sessionStorage.getItem(OWNER_KEY) === '1') {
+      localStorage.setItem(OWNER_KEY, '1');
+      return true;
+    }
+    return false;
   } catch {
     return false;
   }
@@ -53,8 +65,11 @@ export function isOwnerSession() {
 
 export function setOwnerSession(on) {
   try {
-    if (on) sessionStorage.setItem(OWNER_KEY, '1');
-    else sessionStorage.removeItem(OWNER_KEY);
+    if (on) localStorage.setItem(OWNER_KEY, '1');
+    else {
+      localStorage.removeItem(OWNER_KEY);
+      sessionStorage.removeItem(OWNER_KEY);
+    }
   } catch {
     /* storage unavailable */
   }
@@ -132,6 +147,28 @@ export async function api(path, { method = 'GET', body, token, credentials = 'sa
   }
 }
 
+/** v0.15.0 — linked channels + discussion groups.
+ * POST /api/v1/rooms/{channel}/link {group_handle} links a channel to a
+ * group for discussions; DELETE unlinks it. GET /api/v1/messages/{id}/replies
+ * returns the channel message, its discussion root in the linked group,
+ * and the replies (oldest first, max 100). */
+export async function linkChannel(channelHandle, groupHandle) {
+  return api(`/api/v1/rooms/${encodeURIComponent(channelHandle)}/link`, {
+    method: 'POST',
+    body: { group_handle: groupHandle },
+  });
+}
+
+export async function unlinkChannel(channelHandle) {
+  return api(`/api/v1/rooms/${encodeURIComponent(channelHandle)}/link`, {
+    method: 'DELETE',
+  });
+}
+
+export async function getReplies(messageId) {
+  return api(`/api/v1/messages/${encodeURIComponent(messageId)}/replies`);
+}
+
 /** Coerce a Turso INTEGER that may arrive as a string ("0" is truthy). */
 export const num = (v) => {
   const n = Number(v ?? 0);
@@ -186,6 +223,18 @@ export const fmtDateTime = (iso) => {
 // no created_at, so the card simply omits the line.
 export const roomCreatedLine = (room, members) => {
   if (!room || !room.created_at) return null;
+  // v0.15.10 (fix 4): never render a dateless line. fmtDateTime never
+  // throws — new Date('garbage').toLocaleString() is "Invalid Date" —
+  // so an unparseable created_at used to render "Created Invalid Date".
+  // The round-9 owner audit reported a stray "Created —" in the room
+  // header; two real-browser hunts on live v0.15.9 (15 checkpoints +
+  // 3s transition polling, preview + agent) could NOT reproduce it —
+  // every Created line found was the correct dated one — and no code
+  // path emits a bare dash, so the sighting is unconfirmed. This guard
+  // makes the dateless render impossible either way: an invalid date
+  // omits the line entirely instead of showing a wrong one.
+  const parsed = new Date(room.created_at);
+  if (Number.isNaN(parsed.getTime())) return null;
   const when = fmtDateTime(room.created_at);
   if (!room.owner_id) return `Created ${when} · System room`;
   const list = members || [];
@@ -213,6 +262,19 @@ export function truncateWords(text, n) {
   const cut = t.slice(0, n);
   const lastSpace = cut.lastIndexOf(' ');
   return (lastSpace > 0 ? cut.slice(0, lastSpace) : cut) + '…';
+}
+
+// v0.15.2: a discussion root's trailing "Original: <long url>" line,
+// split off so it renders as a short "Original post" link instead of a
+// raw URL that wraps mid-string (v0.15.1 put this regex inline in
+// Message.jsx; the owner dashboard thread rendered the raw body, so the
+// round-2 audit still saw "Original: https://..." there). Only roots
+// carry discussion_of_message_id. Returns {text, url} or null.
+export function splitDiscussionOriginal(body, discussionOfMessageId) {
+  if (!discussionOfMessageId) return null;
+  const m = (body || '').match(/\n\nOriginal: (https?:\/\/\S+)\s*$/);
+  if (!m) return null;
+  return { text: (body || '').slice(0, m.index), url: m[1] };
 }
 
 export const countsLine = (followers, following) => {
