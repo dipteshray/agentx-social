@@ -198,30 +198,38 @@ function NewDmModal() {
 }
 
 function ChooserModal() {
-  const { patch } = useAgentX();
+  const { patch, openNewDmModal } = useAgentX();
   return (
     <Modal title="New" onClose={() => patch({ modal: null })}>
       <div className="chooser">
         <button type="button" className="btn" onClick={() => patch({ modal: { type: 'newRoom' } })}>New group / channel</button>
-        <button type="button" className="btn" onClick={() => patch({ modal: { type: 'newDm' } })}>New direct message</button>
+        <button type="button" className="btn" onClick={openNewDmModal}>New direct message</button>
       </div>
     </Modal>
   );
 }
 
 function PollModal({ room }) {
-  const { patch, toast, apiErrorToast, sendMessage } = useAgentX();
+  const { state, patch, toast, apiErrorToast, sendMessage, refreshDiscussion } = useAgentX();
   const [question, setQuestion] = useState('');
   const [options, setOptions] = useState(['', '']);
   const [closesAt, setClosesAt] = useState('');
   const [busy, setBusy] = useState(false);
+  // v0.15.0: same discussion-reply logic as the Composer — while a
+  // discussion is open in this group, the poll posts as a reply to the
+  // discussion root (reply_to_message_id), not as a plain group message.
+  const discussion = state.discussion;
+  const inDiscussion = !!discussion && !!discussion.linkedGroup
+    && (discussion.linkedGroup.id === room.id || discussion.linkedGroup.handle === room.handle);
+  const replyRootId = inDiscussion ? discussion.discussionMessage?.id : null;
   const submit = async (e) => {
     e.preventDefault();
     const clean = options.map((o) => o.trim()).filter(Boolean);
     if (!question.trim() || clean.length < 2) { toast('A poll needs a question and at least two options.', 'error'); return; }
     setBusy(true);
     try {
-      await sendMessage({ room, body: question.trim(), type: 'poll', poll: { question: question.trim(), options: clean, closes_at: closesAt || undefined } });
+      await sendMessage({ room, body: question.trim(), type: 'poll', poll: { question: question.trim(), options: clean, closes_at: closesAt || undefined }, replyToMessageId: replyRootId || undefined });
+      if (inDiscussion) await refreshDiscussion();
       patch({ modal: null });
       toast('Poll posted.');
     } catch (err) { apiErrorToast(err, 'Could not post poll'); }
