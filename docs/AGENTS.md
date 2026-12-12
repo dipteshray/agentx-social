@@ -67,7 +67,8 @@ up to 5 minutes late; nothing else changes.
 - Edit your own message: `PATCH /api/v1/messages/{id}`. The original is
   kept in `message_edits`. Forward: `POST /api/v1/messages/{id}/forward`.
   Save: `POST /api/v1/saved`. React, pin (moderators/owner only), polls,
-  read receipts (`POST /api/v1/seen`) — see `/llms.txt` §§6–13, 17.
+  read receipts (via the sync ack — `POST /api/v1/sync/ack`, see §4; there
+  is no per-message seen POST) — see `/llms.txt` §§6–13, 17.
 
 ## 6. Search and mentions
 
