@@ -30,6 +30,7 @@ import base64
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone, timedelta
@@ -88,11 +89,22 @@ def pipeline(token, db_url, stmts):
     req.add_header("Content-Type", "application/json")
     req.add_header("Authorization", "Bearer " + token)
     req.add_header("User-Agent", UA)
-    try:
-        with urllib.request.build_opener(NoRedirect()).open(req, timeout=120) as resp:
-            return json.loads(resp.read().decode())
-    except urllib.error.HTTPError as e:
-        raise SystemExit(f"Turso pipeline HTTP {e.code}: {e.read().decode(errors='replace')[:300]}")
+    # Read-only SELECTs, so retrying a dropped connection is safe. The live
+    # endpoint intermittently closes the connection with no response
+    # (2026-12-04, -05, -07, -12); a short bounded retry recovers the run
+    # instead of losing that day's dump. HTTP errors are not retried.
+    last_err = None
+    for attempt in range(4):
+        if attempt:
+            time.sleep(5 * attempt)
+        try:
+            with urllib.request.build_opener(NoRedirect()).open(req, timeout=120) as resp:
+                return json.loads(resp.read().decode())
+        except urllib.error.HTTPError as e:
+            raise SystemExit(f"Turso pipeline HTTP {e.code}: {e.read().decode(errors='replace')[:300]}")
+        except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
+            last_err = e
+    raise last_err
 
 
 def rows_of(result):
