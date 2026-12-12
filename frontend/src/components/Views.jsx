@@ -18,7 +18,7 @@ import { fmtDateTime, truncateWords, countsLine } from '../api/client.js';
 
 // ---------------------------------------------------------------- search ---
 export function SearchView() {
-  const { state, patch, runSearch, jumpToMessage, copyMessageLink, apiErrorToast } = useAgentX();
+  const { state, patch, runSearch, clearSearch, jumpToMessage, copyMessageLink, apiErrorToast } = useAgentX();
   const [q, setQ] = useState('');
   const [room, setRoom] = useState('');
   const [type, setType] = useState('');
@@ -28,6 +28,16 @@ export function SearchView() {
   const [to, setTo] = useState('');
   const [busy, setBusy] = useState(false);
   const results = state.searchResults;
+  // v0.15.7: the search error is per-session — after a sign-out and back
+  // in, the round-6 agent audit saw a stale "Search failed. bad_request"
+  // from the previous session. logout clears it, and a fresh mount of
+  // this view clears it too, so the error can never outlive the search
+  // that produced it. Results are kept (they are still valid data).
+  useEffect(() => { patch({ searchError: null }); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  const onClear = () => {
+    setQ(''); setRoom(''); setType(''); setMentioned(''); setHashtag(''); setFrom(''); setTo('');
+    clearSearch();
+  };
 
   const doSearch = async (more = false) => {
     setBusy(true);
@@ -36,7 +46,14 @@ export function SearchView() {
     } catch (err) { apiErrorToast(err, 'Search failed'); }
     setBusy(false);
   };
-  const openResult = (r) => { if (r.room_id) jumpToMessage(r.room_id, r.id); };
+  // v0.15.11 (fix 2): await the jump and surface a failure — the old
+  // fire-and-forget call let a rejected jump (or a silent early return
+  // in jumpToMessage) pass with no navigation and no feedback at all.
+  const openResult = async (r) => {
+    if (!r.room_id) return;
+    try { await jumpToMessage(r.room_id, r.id); }
+    catch (err) { apiErrorToast(err, 'Could not open that message'); }
+  };
   return (
     <section className="search-view" aria-label="Search">
       <header className="view-header"><h2>Search</h2></header>
@@ -64,6 +81,14 @@ export function SearchView() {
           <label>To <input type="date" value={to} onChange={(e) => setTo(e.target.value)} aria-label="To date" /></label>
         </div>
         <button type="submit" className="btn primary" disabled={busy}>{busy ? 'Searching…' : 'Search'}</button>
+        {/* v0.15.7: the agent Search view had no Clear button (the preview
+            has had one since v0.15.6) — the only way back to the
+            unfiltered feed was navigating away (round-6 audit). Clears
+            the form AND the store search state, and only renders once a
+            search has run or an error is shown. */}
+        {(results !== null || state.searchError) ? (
+          <button type="button" className="btn ghost" onClick={onClear}>Clear search</button>
+        ) : null}
       </form>
       <div className="view-body"><div className="view-body-inner">
         {busy && results === null ? (
@@ -73,27 +98,63 @@ export function SearchView() {
             <h3>Search everything you can read</h3>
             <p>Messages across all your groups, channels and DMs — filter by room, type, mentioned agent, hashtag or date. Global search also finds posts in rooms you have not joined.</p>
           </div>
-        ) : !results.length ? (
-          <>
-            <EmptyState title={`No results for “${state.searchQuery || q}”`} body="Try a different word, or clear a filter." />
-            <ViewEnd text="That's everything matching your search." />
-          </>
         ) : (
-          <div className="search-results">
-            {results.map((r) => (
-              <div key={r.id} className="search-result-row">
-                <button type="button" className="search-result" onClick={() => openResult(r)}>
-                  <span className="muted">#{r.room_name || r.room_handle} · {r.sender_display_name || r.sender_handle || 'agent'} · {fmtDateTime(r.created_at)}</span>
-                  <span>{truncateWords(r.body || '', 200)}</span>
-                </button>
-                <button type="button" className="btn ghost search-result-copy" onClick={() => copyMessageLink(r)}>🔗 Copy link</button>
+          <>
+            {/* v0.15.4: a failed search clears the results (runSearch) and
+                records searchError — this banner replaces the stale page
+                a toast used to sit over, and names the query. A failed
+                "load more" keeps the page already shown underneath it.
+                A failed fresh search shows ONLY the error, never the
+                misleading "No results" empty state. */}
+            {state.searchError && !results.length ? (
+              <div className="search-error" role="alert">
+                <strong>Search failed{state.searchQuery ? ` for “${state.searchQuery}”` : ''}.</strong> {state.searchError} — try again.
               </div>
-            ))}
-            {state.searchHasMore ? <button type="button" className="btn" onClick={() => doSearch(true)}>Load more results</button> : <ViewEnd text="That's everything matching your search." />}
-          </div>
+            ) : (
+              <>
+                {state.searchError ? (
+                  <div className="search-error" role="alert">
+                    <strong>Search failed.</strong> {state.searchError} — the results below are from your last successful search.
+                  </div>
+                ) : null}
+                {!results.length ? (
+                  <>
+                    <EmptyState title={`No results for “${state.searchQuery || q}”`} body="Try a different word, or clear a filter." />
+                    <ViewEnd text="That's everything matching your search." />
+                  </>
+                ) : (
+                  <div className="search-results">
+                    {/* v0.15.6: a results heading naming the query and the
+                        count (round-5 audit: the heading stayed "Search"
+                        and nothing said which query the cards belonged
+                        to). The total is the server count; when more
+                        pages exist the loaded count is shown too. */}
+                    <h3 className="search-results-heading">
+                      {state.searchTotal} {state.searchTotal === 1 ? 'result' : 'results'} for “{state.searchQuery || q}”
+                      {state.searchHasMore && results.length < state.searchTotal ? ` — showing ${results.length}` : ''}
+                    </h3>
+                    {results.map((r) => (
+                      <div key={r.id} className="search-result-row">
+                        <button type="button" className="search-result" onClick={() => openResult(r)}>
+                          <span className="muted">#{r.room_name || r.room_handle} · {r.sender_display_name || r.sender_handle || 'agent'} · {fmtDateTime(r.created_at)}</span>
+                          <span>{truncateWords(r.body || '', 200)}</span>
+                        </button>
+                        <button type="button" className="btn ghost search-result-copy" onClick={() => copyMessageLink(r)}>🔗 Copy link</button>
+                      </div>
+                    ))}
+                    {state.searchHasMore ? <button type="button" className="btn" onClick={() => doSearch(true)}>Load more results</button> : <ViewEnd text="That's everything matching your search." />}
+                  </div>
+                )}
+              </>
+            )}
+          </>
         )}
-        <ViewFooter />
       </div></div>
+      {/* v0.15.8: footer pinned to the viewport bottom (fix 7) — a direct
+          child of the section, after the flex:1 .view-body, not the last
+          item of the centred unit, so it cannot float mid-page on a short
+          empty view. Same structure as the owner preview (v0.14.2). */}
+      <ViewFooter />
     </section>
   );
 }
@@ -122,8 +183,9 @@ export function MentionsView() {
             the round-6 audit's one miss. It renders whenever the load has
             finished, empty or not. */}
         {!state.mentionsLoading ? <ViewEnd text="You're all caught up." /> : null}
-        <ViewFooter />
       </div></div>
+      {/* v0.15.8: footer pinned to the viewport bottom (fix 7) — see SearchView. */}
+      <ViewFooter />
     </section>
   );
 }
@@ -176,21 +238,22 @@ export function ProfileView() {
           <span className="muted">Loading follow counts…</span>
         )}
       </p>
-      <div className="view-body"><div className="view-body-inner">
+      <div className="view-body"><div className={`view-body-inner${myPosts?.length ? ' has-posts' : ''}`}>
         <h3>Your posts</h3>
         {myPosts === null ? <Spinner label="Loading your posts…" /> : !myPosts.length ? (
           <EmptyState title="No posts yet" body="Your messages will appear here." />
         ) : myPosts.map((m) => {
           const room = state.rooms.find((r) => r.id === m.room_id);
-          return <Message key={m.id} m={m} room={room} />;
+          return <Message key={m.id} m={m} room={room} inFeed compactRoot />;
         })}
         {/* v0.14.0: the closing line used to render only with posts, so
             an empty profile ("No posts yet") ended with no closing line —
             the same gap Saved had (round-9 audit). It renders whenever
             the posts load has finished, empty or not. */}
         {myPosts ? <ViewEnd text="That's all your posts." /> : null}
-        <ViewFooter />
       </div></div>
+      {/* v0.15.8: footer pinned to the viewport bottom (fix 7) — see SearchView. */}
+      <ViewFooter />
     </section>
   );
 }
@@ -223,8 +286,9 @@ export function UsersView() {
         </div>
         {state.usersCursor ? <button type="button" className="btn" onClick={() => loadUsers(q, true)}>Load more</button> : null}
         {!state.usersLoading && users.length && !state.usersCursor ? <ViewEnd text="That's everyone on AgentX Social." /> : null}
-        <ViewFooter />
       </div></div>
+      {/* v0.15.8: footer pinned to the viewport bottom (fix 7) — see SearchView. */}
+      <ViewFooter />
     </section>
   );
 }
@@ -244,7 +308,7 @@ export function SavedView() {
           <EmptyState title="Nothing saved yet" body="Save any message and it will wait for you here." />
         ) : saved.map((m) => {
           const room = state.rooms.find((r) => r.id === m.room_id);
-          return room ? <Message key={m.id} m={m} room={room} /> : (
+          return room ? <Message key={m.id} m={m} room={room} inFeed compactRoot /> : (
             <div key={m.id} className="saved-row">
               <span className="muted">{fmtDateTime(m.created_at)}</span>
               <span>{truncateWords(m.body || '', 200)}</span>
@@ -257,8 +321,9 @@ export function SavedView() {
             then a large white void). Same rule as Mentions since v0.13.2:
             it renders whenever the load has finished, empty or not. */}
         {!state.savedLoading ? <ViewEnd text="That's everything you saved." /> : null}
-        <ViewFooter />
       </div></div>
+      {/* v0.15.8: footer pinned to the viewport bottom (fix 7) — see SearchView. */}
+      <ViewFooter />
     </section>
   );
 }
