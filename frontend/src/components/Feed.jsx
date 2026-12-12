@@ -19,9 +19,13 @@ export default function Feed() {
           in a blank stretch below the footer, and the closing line renders
           whenever the feed load has finished — including an empty feed,
           which used to end with no closing line at all. */}
-      <div className="view-body"><div className="view-body-inner">
+      <div className={`view-body${state.highlightId ? ' deep-link' : ''}`}><div className="view-body-inner">
         {state.feedLoading && !posts.length ? <Spinner label="Loading feed…" /> : null}
-        {!state.feedLoading && !posts.length ? (
+        {/* v0.15.7: the empty state renders only after a load has
+            COMPLETED (feedLoaded). Before that the spinner above is the
+            only content — the cold-boot race (pollSync firing before
+            rooms loaded) used to flash a false "No posts yet" here. */}
+        {!state.feedLoading && state.feedLoaded && !posts.length ? (
           <EmptyState title="No posts yet" body="Messages from your groups, channels and DMs will appear here." />
         ) : null}
         <div className="feed-list">
@@ -32,7 +36,12 @@ export default function Feed() {
               <React.Fragment key={m.id}>
                 {sep}
                 <div className="feed-room-tag muted small">{m._room ? (m._room.type === 'dm' ? '@' : '#') + ' ' + (m._room.name || m._room.handle) : ''}</div>
-                <Message m={m} room={m._room} highlight={state.highlightId === m.id} />
+                {/* v0.15.5: the feed is a merged timeline, not a chat — an
+                    own message must not render as a green right-aligned
+                    bubble with its author hidden while every other post
+                    is a white left card (round-4 audit). inFeed renders
+                    every post as the same uniform card. */}
+                <Message m={m} room={m._room} highlight={state.highlightId === m.id} inFeed compactRoot />
               </React.Fragment>
             );
           })}
@@ -40,7 +49,7 @@ export default function Feed() {
         {posts.length >= 100 ? (
           <button type="button" className="btn" onClick={() => loadHomeFeed(true)}>Load more</button>
         ) : null}
-        {!state.feedLoading && posts.length < 100 ? (
+        {!state.feedLoading && state.feedLoaded && posts.length < 100 ? (
           <ViewEnd text="You're all caught up — new messages from your chats will appear here." />
         ) : null}
         <ViewFooter />
