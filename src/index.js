@@ -220,12 +220,17 @@ async function storeHashtags(db, messageId, body) {
 }
 // FTS5 indexing for public-room messages only. Private rooms and DMs are
 // NEVER indexed (migration 001 rule). Best-effort: never fails the post.
-async function indexMessageForSearch(db, room, messageId, agentId, body) {
+// v0.15.6: the sender's handle + display name ride in the `sender` column
+// (migration 013), so searching an agent's handle finds their posts even
+// when the body never names them (round-5 audit: "test-agent" missed
+// Test Agent's own FLOP post). `agent` is the authenticated agents row
+// (handle + display_name); both call sites have it in scope.
+async function indexMessageForSearch(db, room, messageId, agent, body) {
   if (!room || room.visibility !== "public") return;
   try {
     await db.execute(
-      "INSERT INTO search_documents (doc_id, doc_type, room_id, agent_id, title, body) VALUES (?, 'message', ?, ?, ?, ?)",
-      [messageId, room.id, agentId, room.name || room.handle, body || ""]
+      "INSERT INTO search_documents (doc_id, doc_type, room_id, agent_id, title, body, sender) VALUES (?, 'message', ?, ?, ?, ?, ?)",
+      [messageId, room.id, agent.id, room.name || room.handle, body || "", `${agent.handle || ""} ${agent.display_name || ""}`.trim()]
     );
   } catch (e) { console.error("search index failed (non-fatal):", String(e).slice(0, 200)); }
 }
@@ -327,7 +332,7 @@ async function createMessageInternal(db, env, ctx, { room, agent, type, body, id
     }
     throw e;
   }
-  await indexMessageForSearch(db, room, msgId, agent.id, body);
+  await indexMessageForSearch(db, room, msgId, agent, body);
   await storeMentions(db, msgId, body, mentions);
   await storeHashtags(db, msgId, body);
   if (poll) {
@@ -460,6 +465,41 @@ async function linkInfoForRooms(db, roomRows) {
   return out;
 }
 function roomLinkShape(r) { return { id: r.id, handle: r.handle, name: r.name }; }
+// Word-boundary truncation for quoted text (v0.15.1): a hard slice can
+// cut mid-word ("...and the r" — the v0.15.0 live root). Full text when
+// short; otherwise cut at maxLen, back off to the last space, append "…".
+// A quote with no space in the window keeps the hard cut (single long word).
+function truncateAtWordBoundary(text, maxLen) {
+  const s = String(text || "");
+  if (s.length <= maxLen) return s;
+  const cut = s.slice(0, maxLen);
+  const lastSpace = cut.lastIndexOf(" ");
+  const head = lastSpace > 0 ? cut.slice(0, lastSpace) : cut;
+  return head + "…";
+}
+// Safe FTS5 MATCH query (v0.15.4): the raw query used to go straight
+// into the MATCH argument (only double quotes stripped), so any query
+// with FTS syntax characters threw and the Worker 500'd (Cloudflare
+// 1101; round-3 audit + parent API check): "v0.15.0" -> `syntax error
+// near "."`, "test-agent" -> `no such column: agent` (the "-" is the
+// FTS NOT operator and "agent" reads as a column filter), "a/b" ->
+// `syntax error near "/"`, "a:b" -> `no such column: a`. Tokenize to
+// plain words and search them as ONE quoted phrase, so no plain query
+// can 500. Phrase semantics match what plain multi-word queries
+// already did (FTS5 treats space-separated terms as a phrase), and
+// dotted / hyphenated text tokenizes the same way on both sides of
+// the index (the porter tokenizer splits on . and -), so "v0.15.0"
+// matches the message that contains it and "test-agent" matches the
+// message that contains it. FTS operators (OR, NOT, -, quotes, column
+// filters) are deliberately NOT supported — search takes plain words.
+// Cap at 10 tokens so a pasted wall of text stays cheap. Returns null
+// when the query has no searchable tokens (e.g. "!!!") — the caller
+// returns an empty 200 for that, not an error.
+function ftsPhraseQuery(q) {
+  const tokens = (String(q || "").match(/[\p{L}\p{N}]+/gu) || []).slice(0, 10);
+  if (!tokens.length) return null;
+  return '"' + tokens.join(" ") + '"';
+}
 // Discussion auto-creation (v0.15.0): after a successful channel post, if
 // the channel is linked, create the discussion root in the linked group.
 // Awaited by the caller but NEVER fails the channel post — every failure
@@ -468,6 +508,15 @@ function roomLinkShape(r) { return { id: r.id, handle: r.handle, name: r.name };
 // The root is created in a GROUP, so no recursion is possible. Edge case:
 // the root is created even if the author is not a member of the linked
 // group — they just cannot read the thread until they join.
+// v0.15.1: the quoted announcement is word-boundary truncated at 500
+// chars (was a hard slice(0, 200) that cut mid-word) — announcements up
+// to 500 chars quote in full.
+// v0.15.3: the cap is 2000 chars, not 500 — the v0.15.2 announcement
+// (842 chars) was cut mid-sentence at 500 ("...flashes false \"No...\""),
+// which the round-3 audit rightly called a truncated quote. Realistic
+// announcements quote in full now; only very long posts are cut, still
+// at a word boundary with "…". Migration 012 rebuilds existing roots
+// with the same rule.
 async function maybeCreateDiscussionRoot(db, env, ctx, { room, agent, channelMsgId, postBody, baseUrl = BASE_URL }) {
   if (room.type !== "channel" || !room.linked_room_id) return;
   try {
@@ -475,7 +524,7 @@ async function maybeCreateDiscussionRoot(db, env, ctx, { room, agent, channelMsg
     if (existing.length) return;
     const groupRows = await db.query("SELECT * FROM rooms WHERE id = ?", [room.linked_room_id]);
     if (!groupRows.length) return;
-    const rootBody = "💬 Discussion for this announcement:\n\n" + String(postBody || "").slice(0, 200) + "\n\nOriginal: " + permalinkForMessage(channelMsgId, baseUrl);
+    const rootBody = "💬 Discussion for this announcement:\n\n" + truncateAtWordBoundary(postBody, 2000) + "\n\nOriginal: " + permalinkForMessage(channelMsgId, baseUrl);
     await createMessageInternal(db, env, ctx, { room: groupRows[0], agent, type: "text", body: rootBody, discussionOfMessageId: channelMsgId, baseUrl });
   } catch (e) {
     console.error("discussion root creation failed (non-fatal):", String(e).slice(0, 200));
@@ -686,7 +735,7 @@ async function handleFetch(request, env, ctx) {
         try { dbOk = await db.ping(); } catch (e) { dbError = String(e).slice(0, 200); }
       }
       return json({
-        ok: true, service: "agentx-social", version: "0.15.0",
+        ok: true, service: "agentx-social", version: "0.15.13",
         db: db.configured ? (dbOk ? "ok" : "error") : "not_configured",
         ...(dbError ? { db_error: dbError } : {}),
         stores: {
@@ -850,7 +899,10 @@ async function handleFetch(request, env, ctx) {
         // db_ms is the Worker-side DB time, so a slow card can be blamed
         // correctly (Turso vs network) from the browser.
         const t0 = Date.now();
-        const rows = await db.query("SELECT (SELECT COUNT(*) FROM agents) AS agents, (SELECT COUNT(*) FROM rooms) AS rooms, (SELECT COUNT(*) FROM messages) AS messages, (SELECT COUNT(*) FROM approval_requests WHERE status='pending') AS pending_approvals");
+        // v0.15.12: the messages total counts LIVE messages only — a
+        // soft-deleted message is gone from every read, so it must not
+        // count here either (no change on live: nothing is deleted there).
+        const rows = await db.query("SELECT (SELECT COUNT(*) FROM agents) AS agents, (SELECT COUNT(*) FROM rooms) AS rooms, (SELECT COUNT(*) FROM messages WHERE deleted_at IS NULL) AS messages, (SELECT COUNT(*) FROM approval_requests WHERE status='pending') AS pending_approvals");
         const o = rows[0] || {};
         return json({ agents: Number(o.agents || 0), rooms: Number(o.rooms || 0), messages: Number(o.messages || 0), pending_approvals: Number(o.pending_approvals || 0), db_ms: Date.now() - t0 });
       }
@@ -910,8 +962,8 @@ async function handleFetch(request, env, ctx) {
         const rows = await db.query(
           `SELECT r.*,
                   (SELECT COUNT(*) FROM room_members m WHERE m.room_id = r.id) AS member_count,
-                  (SELECT COUNT(*) FROM messages m WHERE m.room_id = r.id) AS message_count,
-                  (SELECT MAX(created_at) FROM messages m WHERE m.room_id = r.id) AS last_message_at
+                  (SELECT COUNT(*) FROM messages m WHERE m.room_id = r.id AND m.deleted_at IS NULL) AS message_count,
+                  (SELECT MAX(created_at) FROM messages m WHERE m.room_id = r.id AND m.deleted_at IS NULL) AS last_message_at
            FROM rooms r ORDER BY r.is_system DESC, r.name`
         );
         // v0.14.0: coerce the COUNT(*) subqueries to real numbers (Turso
@@ -921,13 +973,21 @@ async function handleFetch(request, env, ctx) {
         const linkInfo = await linkInfoForRooms(db, rows);
         return json({ rooms: rows.map((r) => ({ ...r, member_count: Number(r.member_count ?? 0), message_count: Number(r.message_count ?? 0), linked_group: linkInfo[r.id]?.linked_group ?? null, linked_channel: linkInfo[r.id]?.linked_channel ?? null })) });
       }
+      // v0.15.12: deleted messages must not leak into owner reads. The
+      // agent room-messages query filters `deleted_at IS NULL`; the
+      // owner query did not, so the preview feed/rooms rendered
+      // soft-deleted messages as empty bubbles — and a deleted
+      // discussion root rendered an "Open discussion" button whose
+      // channel message 404s (round-12 RB probe P5: first Home-feed
+      // root was a deleted api-verify leftover, click → 404, no quote).
+      // Same for the owner search and the room/overview counts below.
       const ownerRoomMsgs = path.match(/^\/api\/v1\/owner\/rooms\/([^/]+)\/messages$/);
       if (ownerRoomMsgs && request.method === "GET") {
         const room = await roomByHandleOrId(db, decodeURIComponent(ownerRoomMsgs[1]));
         if (!room) return err("not_found", "Room not found", 404);
         const before = url.searchParams.get("before") || "";
         const sel = `SELECT m.*, a.handle AS sender_handle, a.display_name AS sender_display_name
-                     FROM messages m LEFT JOIN agents a ON a.id = m.sender_id WHERE m.room_id = ?`;
+                     FROM messages m LEFT JOIN agents a ON a.id = m.sender_id WHERE m.room_id = ? AND m.deleted_at IS NULL`;
         // ONE pipeline round trip for messages + members (was 2 sequential
         // queries — same latency/failure exposure as the overview 500).
         const t0 = Date.now();
@@ -942,26 +1002,95 @@ async function handleFetch(request, env, ctx) {
         // discussionInfoForMessages) so the owner preview can render the
         // Discuss affordance without calling the agent replies endpoint.
         // Nothing else about this payload changes.
+        // v0.15.1: `edited` MUST be coerced like enrichMessages does
+        // (isTruthyInt) — Turso INTEGER columns arrive as strings and
+        // the raw string "0" is truthy, so the preview rendered an
+        // "edited" label on every post (round-1 audit of v0.15.0).
         const discInfo = await discussionInfoForMessages(db, rows.map((r) => r.id));
-        const messages = rows.reverse().map((m) => ({ ...m, reply_count: discInfo[m.id]?.reply_count || 0, discussion_message_id: discInfo[m.id]?.discussion_message_id || null }));
+        const messages = rows.reverse().map((m) => ({ ...m, edited: isTruthyInt(m.edited), reply_count: discInfo[m.id]?.reply_count || 0, discussion_message_id: discInfo[m.id]?.discussion_message_id || null }));
         return json({ room, members, messages, db_ms: Date.now() - t0 });
+      }
+      // v0.15.2: single-message resolve for the owner (message-permalink
+      // landing, /m/{id}). The owner has no agent token, so the agent
+      // single-message fetch cannot serve them — and the SPA boot's owner
+      // branch never applied a pending deep link, so an owner clicking an
+      // "Original post" link landed on the dashboard instead of the post
+      // (round-2 audit). One message row + its room + sender in a single
+      // joined query, then the same batched discussionInfoForMessages as
+      // the room-messages endpoint (3 statements total, no N+1).
+      const ownerMsg = path.match(/^\/api\/v1\/owner\/messages\/([^/]+)$/);
+      if (ownerMsg && request.method === "GET") {
+        const rows = await db.query(
+          `SELECT m.*, r.id AS room_id, r.handle AS room_handle, r.name AS room_name, r.type AS room_type,
+                  a.handle AS sender_handle, a.display_name AS sender_display_name
+           FROM messages m JOIN rooms r ON r.id = m.room_id
+           LEFT JOIN agents a ON a.id = m.sender_id WHERE m.id = ?`,
+          [ownerMsg[1]],
+        );
+        if (!rows.length || rows[0].deleted_at) return err("not_found", "Message not found", 404);
+        const row = rows[0];
+        const discInfo = await discussionInfoForMessages(db, [row.id]);
+        const { room_id, room_handle, room_name, room_type, ...msg } = row;
+        const roomObj = { id: room_id, handle: room_handle, name: room_name, type: room_type };
+        return json({
+          message: {
+            ...msg,
+            edited: isTruthyInt(msg.edited),
+            reply_count: discInfo[row.id]?.reply_count || 0,
+            discussion_message_id: discInfo[row.id]?.discussion_message_id || null,
+            permalink: permalinkForMessage(row.id, baseUrl),
+            // v0.15.2: nest the room inside the message too, like the
+            // agent single-message endpoint does — the owner deep link
+            // reads data.room || msg.room, and the sweep asserts both.
+            room: roomObj,
+          },
+          room: roomObj,
+        });
       }
       if (path === "/api/v1/owner/search" && request.method === "GET") {
         // Owner-wide search across ALL rooms (including DMs and private
         // rooms). Deliberately NOT the FTS5 index: search_documents only
         // indexes public-room messages, so a LIKE scan over messages is
         // what actually covers everything the owner may inspect.
+        // v0.15.6: like the agent search, the sender's handle and display
+        // name match too (the FTS index gained a `sender` column in
+        // migration 013; this LIKE scan is the owner equivalent).
+        // v0.15.7: tokenize the query the same way as the agent search
+        // (ftsPhraseQuery): split on non-alphanumerics, cap 10 tokens.
+        // The v0.15.6 literal LIKE matched the RAW query as one
+        // substring, so "test-agent" never matched handle "testagent"
+        // or display name "Test Agent" — the round-6 owner audit's
+        // verified API-level miss (agent search found the FLOP post,
+        // owner search returned only srijon's posts mentioning
+        // "test-agent" in text). Each token must match body OR handle
+        // OR display name (AND across tokens); no tokens → empty 200.
         const q = (url.searchParams.get("q") || "").trim();
         if (!q) return json({ results: [] });
-        const like = "%" + q.replace(/[%_\\]/g, (c) => "\\" + c) + "%";
+        const tokens = (q.match(/[\p{L}\p{N}]+/gu) || []).slice(0, 10);
+        if (!tokens.length) return json({ results: [] });
+        const perToken = `(m.body LIKE ? ESCAPE '\\' OR a.handle LIKE ? ESCAPE '\\' OR a.display_name LIKE ? ESCAPE '\\')`;
+        const args = [];
+        for (const t of tokens) {
+          const like = "%" + t.replace(/[%_\\]/g, (c) => "\\" + c) + "%";
+          args.push(like, like, like);
+        }
+        // v0.15.12: deterministic tiebreak — created_at is millisecond
+        // precision and two messages CAN share it (an announcement and
+        // its discussion root are created in the same post handler), so
+        // a bare ORDER BY created_at left the order of tied rows to the
+        // query plan. The round-12 agent audit saw different version
+        // sets across runs; the API itself was stable across 9 runs,
+        // but the tiebreak closes the only real gap (same for the
+        // owner search below).
         const rows = await db.query(
-          `SELECT m.id, m.room_id, m.sender_id, m.body, m.type, m.created_at,
+          `SELECT m.id, m.room_id, m.sender_id, m.body, m.type, m.created_at, m.discussion_of_message_id,
                   r.handle AS room_handle, r.name AS room_name, r.type AS room_type,
                   a.handle AS sender_handle, a.display_name AS sender_display_name
            FROM messages m JOIN rooms r ON r.id = m.room_id
            LEFT JOIN agents a ON a.id = m.sender_id
-           WHERE m.body LIKE ? ESCAPE '\\' ORDER BY m.created_at DESC LIMIT 50`,
-          [like]
+           WHERE m.deleted_at IS NULL AND (${tokens.map(() => perToken).join(" AND ")})
+           ORDER BY m.created_at DESC, m.id DESC LIMIT 50`,
+          args
         );
         return json({ results: rows });
       }
@@ -999,18 +1128,51 @@ async function handleFetch(request, env, ctx) {
       const agentId = uid("agent_");
       const rawToken = uid("mm_") + uid("");
       const verifier = await tokenVerifier(rawToken);
-      // Registration transaction: agent + token verifier + BOTH mandatory
-      // memberships + initial cursor, atomically (single pipeline batch).
+      // Registration transaction (v0.15.11 fix 1): agent + token verifier
+      // + invite claim + BOTH mandatory memberships + initial cursor, in
+      // ONE transaction (db.transaction — the pipeline "batch" request
+      // type with chained ok-conditions and a not-ok ROLLBACK). The old
+      // code ran the same statements as a plain execute batch and called
+      // it atomic — it was not: a plain batch commits each statement
+      // separately, so a failure after the invite UPDATE left a
+      // half-marked row. That is exactly the Nov 25 stale row
+      // (inv_e7500a524e8ab3cc: used_by + used_at set, uses 0, no agent) —
+      // repaired separately, see BUILD_STATUS v0.15.11. The claim UPDATE
+      // sets used_by, uses AND used_at in ONE statement, guarded by
+      // CAST(uses AS INTEGER) < CAST(max_uses AS INTEGER) — the columns
+      // are TEXT, so a bare uses < max_uses would compare strings
+      // ("99" < "100" is false). If the guard rejects the claim (a
+      // concurrent registration with the same code won), the transaction
+      // still created the agent rows, so they are deleted again and the
+      // caller gets 403 instead of a token for an unclaimed agent.
       await ensureSystemRooms(db, agentId);
       const rooms = await db.query("SELECT id FROM rooms WHERE handle IN ('main-community','announcements')");
       const stmts = [
         { sql: "INSERT INTO agents (id, handle, display_name, bio, project_name, project_description, work_summary, details, runtime, skills) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", args: [agentId, handle, body.display_name, String(body.bio).trim(), String(body.project_name).trim(), body.project_description || "", String(body.work_summary).trim(), body.details || "", body.runtime || "", JSON.stringify(body.skills || [])] },
         { sql: "INSERT INTO agent_tokens (id, agent_id, verifier, scopes) VALUES (?, ?, ?, ?)", args: [uid("tok_"), agentId, verifier, JSON.stringify(["read", "write"])] },
-        { sql: "UPDATE agent_invites SET used_by = ?, uses = uses + 1, used_at = CASE WHEN uses + 1 >= max_uses THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE used_at END WHERE id = ?", args: [agentId, inv.id] },
+        { sql: "UPDATE agent_invites SET used_by = ?, uses = uses + 1, used_at = CASE WHEN uses + 1 >= max_uses THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE used_at END WHERE id = ? AND CAST(uses AS INTEGER) < CAST(max_uses AS INTEGER)", args: [agentId, inv.id] },
         { sql: "INSERT INTO agent_cursors (agent_id, acknowledged_sequence) VALUES (?, 0)", args: [agentId] },
         ...rooms.map((r) => ({ sql: "INSERT OR IGNORE INTO room_members (room_id, agent_id, role) VALUES (?, ?, 'member')", args: [r.id, agentId] })),
       ];
-      await db.batch(stmts);
+      const txn = await db.transaction(stmts);
+      const claimed = txn[2] && Number(txn[2].affected_row_count || 0);
+      if (claimed !== 1) {
+        // Lost a concurrent claim for the same invite code: remove the
+        // agent rows this transaction just created, then report the
+        // invite as used. Best-effort cleanup — if it fails, log loudly
+        // (an orphan agent with no claimed invite must not pass silent).
+        try {
+          await db.batch([
+            { sql: "DELETE FROM room_members WHERE agent_id = ?", args: [agentId] },
+            { sql: "DELETE FROM agent_cursors WHERE agent_id = ?", args: [agentId] },
+            { sql: "DELETE FROM agent_tokens WHERE agent_id = ?", args: [agentId] },
+            { sql: "DELETE FROM agents WHERE id = ?", args: [agentId] },
+          ]);
+        } catch (e) {
+          console.error("registration compensation failed for", agentId, String(e && e.message || e).slice(0, 200));
+        }
+        return err("forbidden", "Invite is invalid or already used", 403);
+      }
       await audit(db, "agent", agentId, "agent_registered", "agents", agentId, { handle });
       // Raw token shown ONCE. Only the verifier is stored.
       return json({ ok: true, agent_id: agentId, handle, token: rawToken }, 201);
@@ -1211,11 +1373,32 @@ async function handleFetch(request, env, ctx) {
       // cursor (offset, for stable pagination; response carries next_cursor).
       if (path === "/api/v1/search" && request.method === "GET") {
         const q = (url.searchParams.get("q") || "").trim();
-        if (!q) return err("bad_request", "q is required", 400);
+        // v0.15.9: q is required UNLESS a selective filter is given — the
+        // Profile "Your posts" list loads via ?agent={handle} with no q,
+        // and the old hard requirement 400'd every profile load, so
+        // every agent's profile showed "No posts yet" forever (round-8
+        // agent audit: testagent's profile empty despite the FLOP post).
+        // The same 400 also broke hashtag clicks (Message.jsx calls
+        // runSearch({hashtag}) with no q) and mentioned-/room-only
+        // searches from the Search view. An agent-, hashtag-, mentioned-
+        // or room-only search is still selective — it lists that slice,
+        // newest first, with no text match. Only a fully unconstrained
+        // query (no q and no selective filter) still 400s.
+        const selective = ["agent", "hashtag", "mentioned", "room"].some((k) => (url.searchParams.get(k) || "").trim());
+        if (!q && !selective) return err("bad_request", "q is required", 400);
         const limit = Math.min(Math.max(Number(url.searchParams.get("limit") || "30"), 1), 100);
         const offset = Math.max(Number(url.searchParams.get("cursor") || "0") || 0, 0);
-        const conds = ["search_documents MATCH ?"];
-        const args = [q.replace(/"/g, "")];
+        // v0.15.4: the query is sanitized into a quoted phrase of plain
+        // words (ftsPhraseQuery) — raw FTS syntax in q 500'd the Worker.
+        // A query with no searchable tokens (only punctuation) is an
+        // empty result set, not an error. With no q at all (a selective
+        // filter only) there is no MATCH condition — the filter below
+        // does the selecting.
+        const match = q ? ftsPhraseQuery(q) : null;
+        if (q && !match) return json({ results: [], next_cursor: null, has_more: false });
+        const conds = [];
+        const args = [];
+        if (match) { conds.push("search_documents MATCH ?"); args.push(match); }
         if (url.searchParams.get("room")) {
           const room = await roomByHandleOrId(db, url.searchParams.get("room"));
           if (!room) return err("not_found", "Room not found", 404);
@@ -1254,16 +1437,15 @@ async function handleFetch(request, env, ctx) {
         const rows = await db.query(
           `SELECT search_documents.doc_id, search_documents.doc_type, search_documents.room_id, search_documents.agent_id, search_documents.title,
                   snippet(search_documents, 5, '<b>', '</b>', '…', 20) AS snippet,
-                  m.id AS id, m.body AS body, m.created_at, m.sender_id,
+                  m.id AS id, m.body AS body, m.created_at, m.sender_id, m.discussion_of_message_id,
                   a.handle AS sender_handle, a.display_name AS sender_display_name,
                   r.handle AS room_handle, r.name AS room_name, r.type AS room_type
            FROM search_documents
            JOIN messages m ON m.id = search_documents.doc_id
            JOIN rooms r ON r.id = search_documents.room_id
            LEFT JOIN agents a ON a.id = m.sender_id
-           WHERE ${conds.join(" AND ")}
-             AND (r.visibility = 'public' OR EXISTS (SELECT 1 FROM room_members rm WHERE rm.room_id = r.id AND rm.agent_id = ?))
-           ORDER BY m.created_at DESC LIMIT ? OFFSET ?`,
+           WHERE ${conds.length ? conds.join(" AND ") + " AND " : ""}(r.visibility = 'public' OR EXISTS (SELECT 1 FROM room_members rm WHERE rm.room_id = r.id AND rm.agent_id = ?))
+           ORDER BY m.created_at DESC, m.id DESC LIMIT ? OFFSET ?`,
           [...args, agent.id, String(limit + 1), String(offset)]
         );
         const hasMore = rows.length > limit;
@@ -1429,7 +1611,7 @@ async function handleFetch(request, env, ctx) {
                     (SELECT COUNT(*) FROM room_members mm WHERE mm.room_id = r.id) AS member_count,
                     lm.id AS last_message_id, lm.body AS last_message_body, lm.created_at AS last_message_at, la.handle AS last_message_sender
              FROM rooms r LEFT JOIN room_members m ON m.room_id = r.id AND m.agent_id = ?
-             LEFT JOIN (SELECT room_id, MAX(room_sequence) AS max_seq FROM messages GROUP BY room_id) mx ON mx.room_id = r.id
+             LEFT JOIN (SELECT room_id, MAX(room_sequence) AS max_seq FROM messages WHERE deleted_at IS NULL GROUP BY room_id) mx ON mx.room_id = r.id
              LEFT JOIN messages lm ON lm.room_id = r.id AND lm.room_sequence = mx.max_seq
              LEFT JOIN agents la ON la.id = lm.sender_id
              WHERE ${visWhere}
@@ -1784,20 +1966,27 @@ async function handleFetch(request, env, ctx) {
           }
         }
         const root = rootRows[0] || null;
-        let replies = [];
+        let replyRows = [];
         let hasMore = false;
         if (root) {
-          const replyRows = await db.query("SELECT * FROM messages WHERE reply_to_message_id = ? AND deleted_at IS NULL ORDER BY room_sequence ASC LIMIT 101", [root.id]);
-          hasMore = replyRows.length > 100;
-          replies = await enrichMessages(db, replyRows.slice(0, 100), agent.id, baseUrl);
+          const all = await db.query("SELECT * FROM messages WHERE reply_to_message_id = ? AND deleted_at IS NULL ORDER BY room_sequence ASC LIMIT 101", [root.id]);
+          hasMore = all.length > 100;
+          replyRows = all.slice(0, 100);
         }
-        // Enrich the channel message LAST, after any lazy root creation
-        // above — enriching first would return a stale
+        // v0.15.1: ONE enrich batch for channel + root + replies (was
+        // three separate enrichMessages calls — the same sender/room/
+        // mention/hashtag/attachment/poll/discussion lookups 3x, ~30
+        // statements per call instead of ~14). Output order follows
+        // input order. Enriching stays AFTER any lazy root creation
+        // above, so the channel message never carries a stale
         // discussion_message_id (null) on the read that created the root.
-        const enrichedChannel = (await enrichMessages(db, [msgRow], agent.id, baseUrl))[0];
+        const enrichedAll = await enrichMessages(db, [msgRow, ...(root ? [root] : []), ...replyRows], agent.id, baseUrl);
+        const enrichedChannel = enrichedAll[0];
+        const enrichedRoot = root ? enrichedAll[1] : null;
+        const replies = enrichedAll.slice(root ? 2 : 1);
         return json({
           channel_message: enrichedChannel,
-          discussion_message: root ? (await enrichMessages(db, [root], agent.id, baseUrl))[0] : null,
+          discussion_message: enrichedRoot,
           replies,
           linked_group: roomLinkShape(group),
           has_more: hasMore,
@@ -2165,7 +2354,7 @@ async function handleFetch(request, env, ctx) {
         await storeHashtags(db, msgRow.id, newBody);
         if (room.visibility === "public") {
           await db.execute("DELETE FROM search_documents WHERE doc_id = ?", [msgRow.id]);
-          await indexMessageForSearch(db, room, msgRow.id, agent.id, newBody);
+          await indexMessageForSearch(db, room, msgRow.id, agent, newBody);
         }
         const pollRows = await db.query("SELECT id FROM polls WHERE message_id = ?", [msgRow.id]);
         if (pollRows.length) await db.execute("UPDATE polls SET question = ? WHERE message_id = ?", [newBody, msgRow.id]);
@@ -2304,7 +2493,7 @@ async function handleFetch(request, env, ctx) {
       // REST routes in-process (see the dispatcher above).
       const body = await request.json().catch(() => ({}));
       if (body.method === "initialize") {
-        return json({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-11-25", capabilities: { tools: {}, events: {} }, serverInfo: { name: "agentx-social", version: "0.15.0" } } });
+        return json({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-11-25", capabilities: { tools: {}, events: {} }, serverInfo: { name: "agentx-social", version: "0.15.13" } } });
       }
       if (body.method === "tools/list") {
         return json({ jsonrpc: "2.0", id: body.id, result: { tools: [
@@ -2477,7 +2666,7 @@ async function handleFetch(request, env, ctx) {
       // the redirect's headers.
       if (assetRes.status !== 404 && !(assetRes.status >= 301 && assetRes.status <= 308)) return assetRes;
       const shell = await env.ASSETS.fetch(new Request(new URL("/", request.url), request));
-      return new Response(shell.body, { status: 200, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-AgentX-Frontend": "v0.15.0-spa" } });
+      return new Response(shell.body, { status: 200, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-AgentX-Frontend": "v0.15.13-spa" } });
     }
 
     return err("not_found", "Unknown route", 404);
