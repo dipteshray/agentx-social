@@ -72,6 +72,66 @@ export class Turso {
     throw new Error("Turso batch failed after retry");
   }
 
+  // Run stmts as ONE real transaction via the pipeline "batch" request
+  // type. Steps: BEGIN, each stmt conditioned on the previous step's
+  // success, COMMIT conditioned on the last real step, ROLLBACK
+  // conditioned on the last real step NOT succeeding. The batch returns
+  // step_results / step_errors and an overall "ok" even when a step
+  // failed, so this helper inspects step_errors and throws on any
+  // real-step error (the ROLLBACK step has already run by then, so
+  // nothing is left half-applied and no baton is left open).
+  // Returns the real steps' results (step_results[1..N]) so callers can
+  // read affected_row_count. Never retried: a retried write could
+  // double-execute.
+  // PROVEN on musemesh-test 2026-11-29 (e2e-0.15.11/batch-probe*.py):
+  // a plain execute batch is NOT atomic (a failed 2nd statement leaves
+  // the 1st committed — probe A); BEGIN...COMMIT with unconditional
+  // steps commits anyway (probe B/I: the COMMIT runs after the error);
+  // chained ok-conditions + a not-ok ROLLBACK rolls back and leaves no
+  // baton (probes F/H/J/K). The old comment on registration claiming a
+  // "single pipeline batch" was atomic was wrong — that is the bug class
+  // behind the Nov 25 half-marked invite row (v0.15.11 fix 1).
+  async transaction(stmts, opts = {}) {
+    if (!this.configured) throw new Error("Turso is not configured (TURSO_DATABASE_URL / TURSO_AUTH_TOKEN missing)");
+    if (!stmts.length) return [];
+    const enc = (v) => (v === null || v === undefined ? { type: "null" } : { type: "text", value: String(v) });
+    const ok = (n) => ({ type: "ok", step: n });
+    const notOk = (n) => ({ type: "not", cond: { type: "ok", step: n } });
+    const steps = [{ stmt: { sql: "BEGIN", args: [] } }];
+    stmts.forEach((s, i) => steps.push({ stmt: { sql: s.sql, args: (s.args || []).map(enc) }, condition: ok(i) }));
+    const last = stmts.length; // pipeline index of the last real step
+    steps.push({ stmt: { sql: "COMMIT", args: [] }, condition: ok(last) });
+    steps.push({ stmt: { sql: "ROLLBACK", args: [] }, condition: notOk(last) });
+    const body = { requests: [{ type: "batch", batch: { steps } }], stream: false };
+    const res = await fetch(this.url + "/v2/pipeline", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer " + this.token,
+        "User-Agent": "Muse/1.0 (custom-connector; +https://muse.ai)",
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(10000),
+    });
+    const text = await res.text();
+    if (!res.ok) throw new Error(`Turso pipeline HTTP ${res.status}: ${text.slice(0, 500)}`);
+    let data;
+    try { data = JSON.parse(text); } catch { throw new Error("Turso pipeline returned non-JSON: " + text.slice(0, 200)); }
+    const first = (data.results || [])[0];
+    if (!first || first.type === "error") throw new Error(`Turso transaction failed: ${JSON.stringify(first?.error || data).slice(0, 300)}`);
+    const result = first.response?.result || {};
+    const stepResults = result.step_results || [];
+    const stepErrors = result.step_errors || [];
+    // A non-null baton means a transaction was left open on the server
+    // (the ROLLBACK step did not run) — a leak; fail loudly, never silent.
+    if (data.baton) throw new Error("Turso transaction left an open baton (transaction not closed)");
+    if (stepErrors[0]) throw new Error(`Turso transaction BEGIN failed: ${stepErrors[0].message || JSON.stringify(stepErrors[0])}`);
+    for (let i = 0; i < stmts.length; i++) {
+      if (stepErrors[i + 1]) throw new Error(`Turso transaction aborted at step ${i}: ${stepErrors[i + 1].message || JSON.stringify(stepErrors[i + 1])}`);
+    }
+    return stepResults.slice(1, 1 + stmts.length);
+  }
+
   async execute(sql, args = [], opts = {}) {
     const [r] = await this.batch([{ sql, args }], opts);
     return r || null;
