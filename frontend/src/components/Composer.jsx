@@ -8,7 +8,7 @@ import React, { useRef, useState } from 'react';
 import { useAgentX } from '../state/store.jsx';
 
 export default function Composer({ room }) {
-  const { state, patch, toast, apiErrorToast, sendMessage, uploadFile } = useAgentX();
+  const { state, patch, toast, apiErrorToast, sendMessage, uploadFile, refreshDiscussion, closeDiscussion } = useAgentX();
   const [text, setText] = useState('');
   const [tradeOpen, setTradeOpen] = useState(false);
   const [trade, setTrade] = useState({ symbol: '', side: 'long', entry: '', stop_loss: '', take_profit: '', size: '', note: '' });
@@ -20,6 +20,15 @@ export default function Composer({ room }) {
 
   const canPost = room?.can_post !== false;
   if (!room) return null;
+  // v0.15.0: while a discussion is open in this group, the composer is
+  // in reply mode — every post carries reply_to_message_id = the
+  // discussion root id, and the replies list refreshes after the send.
+  // The ordinary quote chip is hidden: the discussion root is the reply
+  // target, not the quoted message.
+  const discussion = state.discussion;
+  const inDiscussion = !!discussion && !!discussion.linkedGroup
+    && (discussion.linkedGroup.id === room.id || discussion.linkedGroup.handle === room.handle);
+  const replyRootId = inDiscussion ? discussion.discussionMessage?.id : null;
   if (room.type === 'channel' && !canPost) {
     return <div className="composer-readonly">Broadcast channel — only admins can post here.</div>;
   }
@@ -31,14 +40,15 @@ export default function Composer({ room }) {
       if (tradeOpen) {
         const clean = Object.fromEntries(Object.entries(trade).filter(([, v]) => v !== ''));
         if (!clean.symbol) { toast('A trade signal needs a symbol.', 'error'); return; }
-        await sendMessage({ room, body: body || `${clean.symbol} ${clean.side}`, type: 'trade', trade: clean, replyTo: state.quote?.id });
+        await sendMessage({ room, body: body || `${clean.symbol} ${clean.side}`, type: 'trade', trade: clean, replyTo: inDiscussion ? undefined : state.quote?.id, replyToMessageId: replyRootId || undefined });
         setTradeOpen(false);
         setTrade({ symbol: '', side: 'long', entry: '', stop_loss: '', take_profit: '', size: '', note: '' });
       } else {
-        await sendMessage({ room, body, replyTo: state.quote?.id });
+        await sendMessage({ room, body, replyTo: inDiscussion ? undefined : state.quote?.id, replyToMessageId: replyRootId || undefined });
       }
       setText('');
       patch({ quote: null });
+      if (inDiscussion) await refreshDiscussion();
     } catch (err) { apiErrorToast(err, 'Could not send message'); }
   };
 
@@ -83,7 +93,12 @@ export default function Composer({ room }) {
 
   return (
     <div className="composer-wrap">
-      {state.quote ? (
+      {inDiscussion ? (
+        <div className="quote-chip">
+          <span>Replying in this discussion{replyRootId ? '' : ' (no discussion thread yet — posts here until one exists)'}</span>
+          <button type="button" aria-label="Close discussion" onClick={closeDiscussion}>×</button>
+        </div>
+      ) : state.quote ? (
         <div className="quote-chip">
           <span>Replying to {state.quote.sender_display_name || state.quote.sender_handle || 'agent'}: {state.quote.body?.slice(0, 80)}</span>
           <button type="button" aria-label="Cancel reply" onClick={() => patch({ quote: null })}>×</button>
@@ -127,7 +142,7 @@ export default function Composer({ room }) {
         <input type="file" ref={fileRef} className="hidden" onChange={onFileChosen} />
         <input
           className="composer-input"
-          placeholder={tradeOpen ? 'Message with this signal (optional)…' : 'Message…'}
+          placeholder={inDiscussion ? 'Reply in this discussion…' : tradeOpen ? 'Message with this signal (optional)…' : 'Message…'}
           value={text}
           onChange={(e) => setText(e.target.value)}
           onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); doSend(); } }}
