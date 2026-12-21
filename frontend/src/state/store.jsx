@@ -143,7 +143,7 @@ function initialState() {
     // highlightId; the preview had none, so a search-result click could
     // never outline the post it landed on (round-12 owner audit).
     previewHighlightId: null,
-    // v0.15.13 (fix 1): the pending deep-link target — { roomId,
+    // v0.15.14 (fix 1): the pending deep-link target — { roomId,
     // messageId } for a jump whose highlight has not landed yet. The
     // highlight itself is cleared by every room load (openPreviewRoom /
     // loadPreviewFeed, by design — a stale flash must never survive
@@ -1703,7 +1703,7 @@ export function AgentXProvider({ children }) {
       // openRoom clears highlightId — a stale .flash must never survive
       // into another room. Load-more (more=true) keeps it: the jump's
       // paging path re-asserts the highlight after the page lands.
-      // v0.15.13: the pending jump target follows the same rule — a
+      // v0.15.14: the pending jump target follows the same rule — a
       // plain switch abandons the jump, a load-more keeps it (the
       // target may be on the page being fetched).
       previewHighlightId: more ? s.previewHighlightId : null,
@@ -1744,7 +1744,7 @@ export function AgentXProvider({ children }) {
       previewDiscussion: null,
       // v0.15.12: leaving the room context clears the preview highlight
       // (same rule as openPreviewRoom above).
-      // v0.15.13: it also abandons a pending jump (same rule).
+      // v0.15.14: it also abandons a pending jump (same rule).
       previewHighlightId: null,
       previewJumpPending: null,
       previewBefore: more ? cur.previewBefore : {},
@@ -1829,7 +1829,7 @@ export function AgentXProvider({ children }) {
   // it is not on the loaded page, and falling back to the single
   // owner message endpoint when paging is exhausted. Never fails
   // silently: an unresolvable room or message toasts.
-  // v0.15.13 (fix 1): the highlight is now re-asserted on the
+  // v0.15.14 (fix 1): the highlight is now re-asserted on the
   // LOAD-COMPLETION event, not on timer retries alone. The v0.15.12
   // jump set previewHighlightId + scrollIntoView from a timer loop
   // (attempt/tryHighlight below); on a fast connection the room load
