@@ -27,8 +27,10 @@ Keeps the last N dumps (default 7), pruning older ones. Prints only per-table
 row counts, the file path, and the file size — no row data, no tokens.
 """
 import base64
+import http.client
 import json
 import os
+import shutil
 import sys
 import time
 import urllib.error
@@ -43,7 +45,11 @@ DB = os.environ.get("TURSO_DB", "musemesh")
 BACKUP_DIR = os.path.expanduser("~/workspace/musemesh-build/backups")
 UA = "Muse/1.0 (custom-connector; +https://muse.ai)"
 IST = timezone(timedelta(hours=5, minutes=30))
-PAGE = 500
+# Small pages on purpose: the pipeline path drops the connection after
+# ~24.4 KB of response body (exactly 24,404 bytes read on two separate
+# runs, 2026-12-14), so each page response is kept well under that and
+# the bounded retry in pipeline() covers the occasional dropped page.
+PAGE = 25
 
 # FK-safe dump order (parents before children). Tables not listed here are
 # dumped after these, alphabetically. FTS5 tables are excluded entirely.
@@ -77,33 +83,66 @@ def turso_platform(path, method="GET", body=None):
         raise SystemExit(f"Turso Platform API HTTP {e.code}: {e.read().decode(errors='replace')[:300]}")
 
 
-def pipeline(token, db_url, stmts):
-    """stmts: list of (sql, args) where args are hrana-typed dicts."""
+def write_json_atomic(path, obj):
+    """Write JSON to a temp file in the same directory, mode 0600, then
+    rename into place so a partial file never looks like a finished one."""
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def pipeline(token, db_url, stmts, label="query"):
+    """stmts: list of (sql, args) where args are hrana-typed dicts.
+    label names the table/page for failure logs (never row data)."""
     body = json.dumps({
         "requests": [
             {"type": "execute", "stmt": {"sql": s, "args": a}} for s, a in stmts
         ],
         "stream": False,
     }).encode()
-    req = urllib.request.Request(db_url + "/v2/pipeline", data=body, method="POST")
-    req.add_header("Content-Type", "application/json")
-    req.add_header("Authorization", "Bearer " + token)
-    req.add_header("User-Agent", UA)
     # Read-only SELECTs, so retrying a dropped connection is safe. The live
-    # endpoint intermittently closes the connection with no response
-    # (2026-12-04, -05, -07, -12); a short bounded retry recovers the run
-    # instead of losing that day's dump. HTTP errors are not retried.
+    # endpoint intermittently drops the connection — with no response
+    # (2026-12-04, -05, -07, -12) or mid-body, raising IncompleteRead
+    # (2026-12-13, then all 4 manual attempts dropped). Each attempt builds
+    # a FRESH Request with Connection: close (a reused Request / pooled
+    # keep-alive socket can keep hitting the dead connection), and the
+    # backoff stretches to ~2 minutes total so a brief endpoint outage
+    # does not lose the day's dump. HTTP errors are not retried.
     last_err = None
-    for attempt in range(4):
+    for attempt in range(6):
         if attempt:
-            time.sleep(5 * attempt)
+            time.sleep(min(5 * 2 ** (attempt - 1), 60))
+        req = urllib.request.Request(db_url + "/v2/pipeline", data=body, method="POST")
+        req.add_header("Content-Type", "application/json")
+        req.add_header("Authorization", "Bearer " + token)
+        req.add_header("User-Agent", UA)
+        req.add_header("Connection", "close")
+        started = time.monotonic()
         try:
             with urllib.request.build_opener(NoRedirect()).open(req, timeout=120) as resp:
                 return json.loads(resp.read().decode())
         except urllib.error.HTTPError as e:
-            raise SystemExit(f"Turso pipeline HTTP {e.code}: {e.read().decode(errors='replace')[:300]}")
-        except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
+            raise SystemExit(f"Turso pipeline HTTP {e.code} on {label}: {e.read().decode(errors='replace')[:300]}")
+        except (urllib.error.URLError, ConnectionError, TimeoutError,
+                http.client.IncompleteRead) as e:
             last_err = e
+            # Context a bare traceback lacks (2026-12-18 failure had none):
+            # which table/page, which attempt, how long, how many bytes.
+            detail = ""
+            if isinstance(e, http.client.IncompleteRead):
+                detail = (f" partial_bytes={len(e.partial or b'')}"
+                          f" expected_more={e.expected}")
+            print(f"pipeline drop: label={label} attempt={attempt + 1}/6 "
+                  f"elapsed={time.monotonic() - started:.1f}s "
+                  f"request_bytes={len(body)} "
+                  f"error={type(e).__name__}: {e}{detail}",
+                  file=sys.stderr, flush=True)
+    print(f"pipeline FAILED after 6 attempts: label={label} "
+          f"request_bytes={len(body)} last_error={type(last_err).__name__}: {last_err}",
+          file=sys.stderr, flush=True)
     raise last_err
 
 
@@ -170,7 +209,7 @@ def main():
     data = pipeline(token, db_url, [(
         "SELECT name FROM sqlite_master WHERE type='table' "
         "AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'search_documents%' "
-        "ORDER BY name", [])])
+        "ORDER BY name", [])], label="table-list")
     tables = [r[0] for r in rows_of(data["results"][0])]
     ordered = [t for t in TABLE_ORDER if t in tables] + \
               [t for t in tables if t not in TABLE_ORDER]
@@ -186,26 +225,122 @@ def main():
                 "passwords or raw tokens. Keep mode 0600, never commit.",
     }, "tables": {}}
     counts = {}
-    for table in ordered:
-        cols_data = pipeline(token, db_url, [(f'PRAGMA table_info("{table}")', [])])
+    # Checkpoint each finished table (mode 0600, beside the dumps, outside
+    # the repo) so one dropped page no longer discards every table already
+    # read. Removed only after the final dump verifies. A leftover
+    # checkpoint is partial state from one run, not a backup.
+    ckpt_dir = os.path.join(out_dir, f".checkpoint-{stamp}")
+    os.makedirs(ckpt_dir, exist_ok=True)
+    os.chmod(ckpt_dir, 0o700)
+    manifest = {"stamp": stamp, "started_at_ist": now.isoformat(), "tables": {}}
+
+    def fetch_table(table):
+        cols_data = pipeline(token, db_url, [(f'PRAGMA table_info("{table}")', [])],
+                             label=f"{table} columns")
         columns = [r[1] for r in rows_of(cols_data["results"][0])]
         all_rows = []
         offset = 0
         while True:
             page = pipeline(token, db_url, [(
-                f'SELECT * FROM "{table}" ORDER BY rowid LIMIT {PAGE} OFFSET {offset}', [])])
+                f'SELECT * FROM "{table}" ORDER BY rowid LIMIT {PAGE} OFFSET {offset}', [])],
+                label=f"{table} offset={offset} limit={PAGE}")
             batch = rows_of(page["results"][0])
             all_rows.extend(batch)
             if len(batch) < PAGE:
                 break
             offset += PAGE
-        dump["tables"][table] = {"columns": columns, "rows": all_rows}
-        counts[table] = len(all_rows)
+        return {"columns": columns, "rows": all_rows}
+
+    def record(table, data, source):
+        dump["tables"][table] = data
+        counts[table] = len(data["rows"])
+        write_json_atomic(os.path.join(ckpt_dir, f"{table}.json"), data)
+        manifest["tables"][table] = {
+            "rows": len(data["rows"]),
+            "finished_at_ist": datetime.now(IST).isoformat(),
+            "source": source,
+        }
+        write_json_atomic(os.path.join(ckpt_dir, "manifest.json"), manifest)
+        print(f"  checkpointed {table}: {len(data['rows'])} rows ({source})",
+              flush=True)
+
+    # Resume tables an earlier failed run already checkpointed, but only
+    # after ONE batched live COUNT(*) confirms each count still matches —
+    # a changed count means refetch. Consistency limit: resumed tables
+    # were read in the earlier run, so the dump can mix states hours
+    # apart; acceptable for this near-static DB, stated here plainly.
+    resumed = {}
+    prior = sorted(
+        (os.path.join(out_dir, n) for n in os.listdir(out_dir)
+         if n.startswith(".checkpoint-") and n != f".checkpoint-{stamp}"),
+        key=os.path.getmtime, reverse=True)
+    for cand in prior[:1]:
+        try:
+            with open(os.path.join(cand, "manifest.json"), encoding="utf-8") as f:
+                prior_manifest = json.load(f)
+            cand_tables = [t for t in ordered if t in prior_manifest["tables"]]
+            if cand_tables:
+                data = pipeline(token, db_url, [
+                    (f'SELECT COUNT(*) FROM "{t}"', []) for t in cand_tables
+                ], label="resume count check")
+                for t, res in zip(cand_tables, data["results"]):
+                    live = rows_of(res)[0][0]
+                    if live == prior_manifest["tables"][t]["rows"]:
+                        with open(os.path.join(cand, f"{t}.json"),
+                                  encoding="utf-8") as f:
+                            resumed[t] = json.load(f)
+                    else:
+                        print(f"  resume skipped {t}: checkpoint "
+                              f"{prior_manifest['tables'][t]['rows']} rows, "
+                              f"live {live}", flush=True)
+        except Exception as e:
+            print(f"  resume check failed ({type(e).__name__}: {e}); "
+                  f"fetching everything fresh", flush=True)
+            resumed = {}
+    for table, data in resumed.items():
+        record(table, data, "resumed, count verified live")
+
+    # One table exhausting its retries must not kill the run (2026-12-19:
+    # agent_invites, the 4th table, dropped and the other 19 tables were
+    # never even attempted). Continue past failures, then a second pass
+    # over just the failed tables — drops cluster in time, so by the
+    # second pass the path may be back.
+    pending = [t for t in ordered if t not in resumed]
+    for pass_no in (1, 2):
+        failed = []
+        for table in pending:
+            try:
+                record(table, fetch_table(table), f"pass {pass_no}")
+            except SystemExit:
+                raise
+            except Exception as e:
+                print(f"  {table} failed pass {pass_no}: "
+                      f"{type(e).__name__}: {e}", file=sys.stderr, flush=True)
+                failed.append(table)
+        pending = failed
+        if not pending:
+            break
+        if pass_no == 1:
+            print(f"  second pass for: {', '.join(pending)}", flush=True)
+    if pending:
+        raise SystemExit(
+            f"Backup incomplete: {', '.join(pending)} still dropping after "
+            f"2 passes; checkpoint kept at {ckpt_dir} "
+            f"({len(counts)}/{len(ordered)} tables done). "
+            f"Next run resumes the finished tables after a live count check.")
 
     path = os.path.join(out_dir, f"{DB}-{stamp}.json")
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(dump, f, ensure_ascii=False)
-    os.chmod(path, 0o600)
+    write_json_atomic(path, dump)
+    # Verify before this counts as a backup (and before pruning/checkpoint
+    # cleanup): it must parse, hold every table, and match the counts read.
+    with open(path, encoding="utf-8") as f:
+        check = json.load(f)
+    for table in ordered:
+        got = len(check["tables"][table]["rows"])
+        if got != counts[table]:
+            raise SystemExit(f"Dump verify failed: {table} has {got} rows, "
+                             f"read {counts[table]}; checkpoint kept at {ckpt_dir}")
+    shutil.rmtree(ckpt_dir)
 
     # Prune older dumps, keep the newest `keep`.
     dumps = sorted(
