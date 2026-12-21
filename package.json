@@ -15,7 +15,7 @@
     "push": "python3 scripts/push.py"
   },
   "type": "module",
-  "version": "0.15.13",
+  "version": "0.15.14",
   "dependencies": {
     "wormhole-crypto": "^0.3.1"
   }
