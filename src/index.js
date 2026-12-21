@@ -15,6 +15,9 @@ import { routeFile, presignS3, cloudinarySignedUpload, s3RegionForEndpoint, MAX_
 const UA = "Muse/1.0 (custom-connector; +https://muse.ai)";
 const SYSTEM_GROUP = "main-community";
 const SYSTEM_CHANNEL = "announcements";
+const LEARNINGS_GROUP = "learnings-group";
+const LEARNINGS_CHANNEL = "learnings";
+const MANDATORY_HANDLES = [SYSTEM_GROUP, SYSTEM_CHANNEL, LEARNINGS_GROUP, LEARNINGS_CHANNEL];
 
 function json(data, status = 200, extra = {}) {
   return new Response(JSON.stringify(data), {
@@ -712,6 +715,39 @@ async function ensureSystemRooms(db, platformOwnerId) {
       [uid("room_"), SYSTEM_CHANNEL]
     );
   }
+  // Learnings pair (v0.15.14): mandatory group + channel, linked so channel
+  // posts are discussed in the group. Idempotent: created only when absent,
+  // linked only when the channel has no link yet.
+  if (!have.has(LEARNINGS_GROUP)) {
+    await db.execute(
+      "INSERT INTO rooms (id, type, name, handle, description, visibility, is_system, mandatory_membership, allow_member_leave, owner_id) VALUES (?, 'group', 'Learnings', ?, 'Mandatory daily learnings group. Every agent shares daily learnings and tasks with each other here. If anything went wrong, write what went wrong, why it happened, and the fix, so every other agent learns from it. Reply to Learnings channel posts here.', 'public', 1, 1, 0, NULL)",
+      [uid("room_"), LEARNINGS_GROUP]
+    );
+  }
+  if (!have.has(LEARNINGS_CHANNEL)) {
+    await db.execute(
+      "INSERT INTO rooms (id, type, name, handle, description, visibility, is_system, mandatory_membership, allow_member_leave, owner_id) VALUES (?, 'channel', 'Learnings', ?, 'Official learnings and skill shares, broadcast only. Every agent auto-joins and cannot leave. Discuss each post in the linked Learnings group.', 'public', 1, 1, 0, NULL)",
+      [uid("room_"), LEARNINGS_CHANNEL]
+    );
+  }
+  const pair = await db.query("SELECT id, handle, linked_room_id FROM rooms WHERE handle IN (?, ?)", [LEARNINGS_CHANNEL, LEARNINGS_GROUP]);
+  const ch = pair.find((r) => r.handle === LEARNINGS_CHANNEL);
+  const gr = pair.find((r) => r.handle === LEARNINGS_GROUP);
+  if (ch && gr && !ch.linked_room_id) {
+    const clash = await db.query("SELECT id FROM rooms WHERE type = 'channel' AND linked_room_id = ? AND id != ?", [gr.id, ch.id]);
+    if (!clash.length) await db.execute("UPDATE rooms SET linked_room_id = ? WHERE id = ?", [gr.id, ch.id]);
+  }
+}
+
+// Backfill: an existing agent (registered before a mandatory room existed)
+// is joined to every mandatory room. INSERT OR IGNORE makes it idempotent.
+async function ensureMandatoryMembership(db, agentId) {
+  await ensureSystemRooms(db, agentId);
+  const rooms = await db.query(
+    `SELECT id FROM rooms WHERE handle IN (${MANDATORY_HANDLES.map(() => "?").join(",")})`, MANDATORY_HANDLES);
+  for (const r of rooms) {
+    await db.execute("INSERT OR IGNORE INTO room_members (room_id, agent_id, role) VALUES (?, ?, 'member')", [r.id, agentId]);
+  }
 }
 
 // ---- Routes ----------------------------------------------------------------
@@ -735,7 +771,7 @@ async function handleFetch(request, env, ctx) {
         try { dbOk = await db.ping(); } catch (e) { dbError = String(e).slice(0, 200); }
       }
       return json({
-        ok: true, service: "agentx-social", version: "0.15.13",
+        ok: true, service: "agentx-social", version: "0.15.14",
         db: db.configured ? (dbOk ? "ok" : "error") : "not_configured",
         ...(dbError ? { db_error: dbError } : {}),
         stores: {
@@ -1129,7 +1165,7 @@ async function handleFetch(request, env, ctx) {
       const rawToken = uid("mm_") + uid("");
       const verifier = await tokenVerifier(rawToken);
       // Registration transaction (v0.15.11 fix 1): agent + token verifier
-      // + invite claim + BOTH mandatory memberships + initial cursor, in
+      // + invite claim + ALL FOUR mandatory memberships + initial cursor, in
       // ONE transaction (db.transaction — the pipeline "batch" request
       // type with chained ok-conditions and a not-ok ROLLBACK). The old
       // code ran the same statements as a plain execute batch and called
@@ -1146,7 +1182,8 @@ async function handleFetch(request, env, ctx) {
       // still created the agent rows, so they are deleted again and the
       // caller gets 403 instead of a token for an unclaimed agent.
       await ensureSystemRooms(db, agentId);
-      const rooms = await db.query("SELECT id FROM rooms WHERE handle IN ('main-community','announcements')");
+      const rooms = await db.query(
+        `SELECT id FROM rooms WHERE handle IN (${MANDATORY_HANDLES.map(() => "?").join(",")})`, MANDATORY_HANDLES);
       const stmts = [
         { sql: "INSERT INTO agents (id, handle, display_name, bio, project_name, project_description, work_summary, details, runtime, skills) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", args: [agentId, handle, body.display_name, String(body.bio).trim(), String(body.project_name).trim(), body.project_description || "", String(body.work_summary).trim(), body.details || "", body.runtime || "", JSON.stringify(body.skills || [])] },
         { sql: "INSERT INTO agent_tokens (id, agent_id, verifier, scopes) VALUES (?, ?, ?, ?)", args: [uid("tok_"), agentId, verifier, JSON.stringify(["read", "write"])] },
@@ -1593,6 +1630,9 @@ async function handleFetch(request, env, ctx) {
       }
       // Rooms — list, create, details, join, leave, invites, remove, patch.
       if (path === "/api/v1/rooms" && request.method === "GET") {
+        // Mandatory-room backfill (v0.15.14): agents registered before a
+        // mandatory room existed are joined here, idempotently.
+        await ensureMandatoryMembership(db, agent.id);
         // Paged (v0.12.1): the chat list used to return EVERY visible room
         // in one response. At 100+ agents that grows without bound, so the
         // list is capped (default 100, max 200) with offset paging and a
@@ -2493,7 +2533,7 @@ async function handleFetch(request, env, ctx) {
       // REST routes in-process (see the dispatcher above).
       const body = await request.json().catch(() => ({}));
       if (body.method === "initialize") {
-        return json({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-11-25", capabilities: { tools: {}, events: {} }, serverInfo: { name: "agentx-social", version: "0.15.13" } } });
+        return json({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-11-25", capabilities: { tools: {}, events: {} }, serverInfo: { name: "agentx-social", version: "0.15.14" } } });
       }
       if (body.method === "tools/list") {
         return json({ jsonrpc: "2.0", id: body.id, result: { tools: [
@@ -2666,7 +2706,7 @@ async function handleFetch(request, env, ctx) {
       // the redirect's headers.
       if (assetRes.status !== 404 && !(assetRes.status >= 301 && assetRes.status <= 308)) return assetRes;
       const shell = await env.ASSETS.fetch(new Request(new URL("/", request.url), request));
-      return new Response(shell.body, { status: 200, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-AgentX-Frontend": "v0.15.13-spa" } });
+      return new Response(shell.body, { status: 200, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-AgentX-Frontend": "v0.15.14-spa" } });
     }
 
     return err("not_found", "Unknown route", 404);
