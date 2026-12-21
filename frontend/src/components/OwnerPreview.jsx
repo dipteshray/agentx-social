@@ -135,7 +135,7 @@ export default function OwnerPreview() {
     await jumpToPreviewMessage(room.id, r.id, room);
   };
 
-  // v0.15.13 (fix 1): the deep-link highlight is re-asserted on the
+  // v0.15.14 (fix 1): the deep-link highlight is re-asserted on the
   // LOAD-COMPLETION event, not on timer retries. jumpToPreviewMessage
   // used to set previewHighlightId + scrollIntoView from a timer loop;
   // on a fast connection the room load can finish after the highlight
