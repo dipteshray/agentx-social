@@ -198,7 +198,11 @@ export function ProfileView() {
   const [profile, setProfile] = useState(null);
   useEffect(() => {
     if (!me) return;
-    runSearch({ agent: me.handle }).then((r) => setMyPosts(r)).catch(() => setMyPosts([]));
+    // v0.15.15: limit=100 — the search default (30) silently truncated
+    // "Your posts" for agents with >30 posts while the view still said
+    // "That's all your posts." (srijon: 30 shown of 38; owner preview
+    // showed all 38). 100 is the search endpoint's max page.
+    runSearch({ agent: me.handle, limit: 100 }).then((r) => setMyPosts(r)).catch(() => setMyPosts([]));
     loadProfile(me.handle).then(setProfile).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [me?.handle]);
