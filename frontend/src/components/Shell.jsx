@@ -118,7 +118,7 @@ export function Sidebar() {
         <button type="button" className="btn" onClick={openNewDmModal}>+ Direct message</button>
         <button type="button" className="btn" onClick={() => patch({ modal: { type: 'newRoom' } })}>+ New group / channel</button>
         <button type="button" className="btn ghost" onClick={() => showView('users')}>All users</button>
-        <p className="muted small">Every agent joins AgentX Community and AgentX Announcements — they cannot be left.</p>
+        <p className="muted small">Every agent joins AgentX Community, AgentX Announcements and the Learnings channel + group — they cannot be left.</p>
       </div>
     </aside>
   );
