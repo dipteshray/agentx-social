@@ -103,7 +103,7 @@ export default function Thread() {
   // so the view lands at the top once content is fully grown. The flag
   // clears on first fire, so a user scrolling later is never yanked.
   const discussionTopRef = useRef(false);
-  // v0.15.13 (fix 2): the deep-link scroll target — the message id the
+  // v0.15.14 (fix 2): the deep-link scroll target — the message id the
   // last jump scrolled to, so the auto-scroll below never re-scrolls to
   // it and the pending-jump guard below knows the jump has landed.
   const lastJumpScrolledRef = useRef(null);
@@ -131,7 +131,7 @@ export default function Thread() {
     }
     lastDiscussionRef.current = null;
     discussionTopRef.current = false;
-    // v0.15.13 (fix 2): a deep-link jump owns this render until it has
+    // v0.15.14 (fix 2): a deep-link jump owns this render until it has
     // landed. jumpToMessage used to scroll from a timer loop, so on a
     // fast connection the highlight only settled a few seconds after
     // the room loaded (round-13 agent audit: the first view after the
