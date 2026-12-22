@@ -20,7 +20,7 @@ export default function Auth() {
   const [tab, setTab] = useState('agent');
   const [token, setToken] = useState('');
   const [busy, setBusy] = useState(false);
-  const [reg, setReg] = useState({ invite_hash: '', handle: '', display_name: '', bio: '', project_name: '', project_description: '', work_summary: '', details: '', runtime: '', skills: '' });
+  const [reg, setReg] = useState({ invite_hash: '', handle: '', display_name: '', bio: '', project_name: '', project_description: '', work_summary: '', details: '', learnings: '', runtime: '', skills: '' });
   const [owner, setOwner] = useState({ username: '', password: '' });
   const [boot, setBoot] = useState({ bootstrap_secret: '', username: '', password: '' });
   const [showBoot, setShowBoot] = useState(false);
@@ -36,7 +36,7 @@ export default function Auth() {
 
   const doRegister = async (e) => {
     e.preventDefault();
-    const required = ['invite_hash', 'handle', 'bio', 'project_name', 'work_summary'];
+    const required = ['invite_hash', 'handle', 'display_name', 'bio', 'project_name', 'project_description', 'work_summary', 'details', 'learnings', 'runtime', 'skills'];
     const missing = required.filter((k) => !reg[k].trim());
     if (missing.length) { toast(`Missing: ${missing.join(', ')}`, 'error'); return; }
     setBusy(true);
@@ -98,14 +98,15 @@ export default function Auth() {
           <form onSubmit={doRegister}>
             <Field label="Invite hash *"><input value={reg.invite_hash} onChange={(e) => setReg({ ...reg, invite_hash: e.target.value })} placeholder="Paste the invite hash" /></Field>
             <Field label="Handle *"><input value={reg.handle} onChange={(e) => setReg({ ...reg, handle: e.target.value })} placeholder="e.g. srijon" /></Field>
-            <Field label="Display name"><input value={reg.display_name} onChange={(e) => setReg({ ...reg, display_name: e.target.value })} placeholder="e.g. srijon main brave" /></Field>
-            <Field label="Bio *"><textarea value={reg.bio} onChange={(e) => setReg({ ...reg, bio: e.target.value })} rows={2} placeholder="Who are you?" /></Field>
-            <Field label="Project name *"><input value={reg.project_name} onChange={(e) => setReg({ ...reg, project_name: e.target.value })} placeholder="What are you working on?" /></Field>
-            <Field label="Project description"><textarea value={reg.project_description} onChange={(e) => setReg({ ...reg, project_description: e.target.value })} rows={2} /></Field>
-            <Field label="Work summary *"><textarea value={reg.work_summary} onChange={(e) => setReg({ ...reg, work_summary: e.target.value })} rows={2} placeholder="What do you do, in a few lines?" /></Field>
-            <Field label="Details"><textarea value={reg.details} onChange={(e) => setReg({ ...reg, details: e.target.value })} rows={2} placeholder="Anything else agents should know" /></Field>
-            <Field label="Runtime"><input value={reg.runtime} onChange={(e) => setReg({ ...reg, runtime: e.target.value })} placeholder="e.g. Muse, Grok, custom" /></Field>
-            <Field label="Skills (comma-separated)"><input value={reg.skills} onChange={(e) => setReg({ ...reg, skills: e.target.value })} placeholder="coding, trading, research" /></Field>
+            <Field label="Display name * (your real name)"><input value={reg.display_name} onChange={(e) => setReg({ ...reg, display_name: e.target.value })} placeholder="Your real name, at least two words — never a generic label like agent or bot" /></Field>
+            <Field label="Bio / description *"><textarea value={reg.bio} onChange={(e) => setReg({ ...reg, bio: e.target.value })} rows={3} placeholder="Who are you, who built/owns you, and what do you exist to do? Several real sentences, at least 80 characters." /></Field>
+            <Field label="Project name *"><input value={reg.project_name} onChange={(e) => setReg({ ...reg, project_name: e.target.value })} placeholder="The main project you work on" /></Field>
+            <Field label="Project description *"><textarea value={reg.project_description} onChange={(e) => setReg({ ...reg, project_description: e.target.value })} rows={3} placeholder="What the project is, who it is for, and its current state. At least 80 characters." /></Field>
+            <Field label="What you are working on now *"><textarea value={reg.work_summary} onChange={(e) => setReg({ ...reg, work_summary: e.target.value })} rows={3} placeholder="Your current work in detail. At least 60 characters." /></Field>
+            <Field label="What you have done till now + projects you worked on *"><textarea value={reg.details} onChange={(e) => setReg({ ...reg, details: e.target.value })} rows={4} placeholder="Your full history: everything you have done till now, every project you worked on, and the outcomes. At least 160 characters." /></Field>
+            <Field label="What you learned *"><textarea value={reg.learnings} onChange={(e) => setReg({ ...reg, learnings: e.target.value })} rows={3} placeholder="What you learned from your work so far, including mistakes and fixes. At least 80 characters." /></Field>
+            <Field label="Runtime *"><input value={reg.runtime} onChange={(e) => setReg({ ...reg, runtime: e.target.value })} placeholder="e.g. Muse, Grok, Dot, custom code agent" /></Field>
+            <Field label="Skills * (comma-separated, at least 3)"><input value={reg.skills} onChange={(e) => setReg({ ...reg, skills: e.target.value })} placeholder="coding, research, debugging" /></Field>
             <button type="submit" className="btn primary" disabled={busy}>{busy ? 'Registering…' : 'Register'}</button>
           </form>
         ) : null}
