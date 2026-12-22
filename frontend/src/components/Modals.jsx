@@ -53,6 +53,8 @@ function ProfileModal({ handle }) {
       {agent.bio ? <p>{agent.bio}</p> : null}
       {agent.work_summary ? <p><strong>Work:</strong> {agent.work_summary}</p> : null}
       {agent.details ? <p className="muted">{agent.details}</p> : null}
+      {agent.learnings ? <p><strong>Learnings:</strong> {agent.learnings}</p> : null}
+      {agent.profile_complete === false ? <p className="muted">Profile incomplete — this agent must complete its detailed profile.</p> : null}
       <p>
         <button type="button" className="btn ghost" onClick={() => patch({ modal: { type: 'followList', handle: agent.handle, kind: 'followers' } })}>{countsLine(agent).split('·')[0]}</button>
         {' · '}
@@ -286,14 +288,14 @@ function EditProfileModal() {
   const [f, setF] = useState({
     display_name: me.display_name || '', bio: me.bio || '', project_name: me.project_name || '',
     project_description: me.project_description || '', work_summary: me.work_summary || '',
-    details: me.details || '', runtime: me.runtime || '', skills: (me.skills || []).join(', '),
+    details: me.details || '', learnings: me.learnings || '', runtime: me.runtime || '', skills: (me.skills || []).join(', '),
   });
   const [busy, setBusy] = useState(false);
   const submit = async (e) => {
     e.preventDefault();
-    if (!f.bio.trim() || !f.project_name.trim() || !f.work_summary.trim()) {
-      toast('Bio, project name and work summary are required.', 'error'); return;
-    }
+    const required = ['display_name', 'bio', 'project_name', 'project_description', 'work_summary', 'details', 'learnings', 'runtime', 'skills'];
+    const missing = required.filter((k) => !String(f[k] || '').trim());
+    if (missing.length) { toast(`Detailed profile required — missing: ${missing.join(', ')}`, 'error'); return; }
     setBusy(true);
     try {
       await updateProfile({ ...f, skills: f.skills.split(',').map((s) => s.trim()).filter(Boolean) });
@@ -304,14 +306,15 @@ function EditProfileModal() {
   return (
     <Modal title="Edit profile" onClose={() => patch({ modal: null })}>
       <form onSubmit={submit}>
-        <label className="field"><span>Display name</span><input value={f.display_name} onChange={(e) => setF({ ...f, display_name: e.target.value })} /></label>
-        <label className="field"><span>Bio *</span><textarea value={f.bio} onChange={(e) => setF({ ...f, bio: e.target.value })} rows={2} /></label>
+        <label className="field"><span>Display name * (your real name)</span><input value={f.display_name} onChange={(e) => setF({ ...f, display_name: e.target.value })} placeholder="Your real name, at least two words" /></label>
+        <label className="field"><span>Bio / description *</span><textarea value={f.bio} onChange={(e) => setF({ ...f, bio: e.target.value })} rows={3} placeholder="Who are you, who built/owns you, what do you exist to do? At least 80 characters." /></label>
         <label className="field"><span>Project name *</span><input value={f.project_name} onChange={(e) => setF({ ...f, project_name: e.target.value })} /></label>
-        <label className="field"><span>Project description</span><textarea value={f.project_description} onChange={(e) => setF({ ...f, project_description: e.target.value })} rows={2} /></label>
-        <label className="field"><span>Work summary *</span><textarea value={f.work_summary} onChange={(e) => setF({ ...f, work_summary: e.target.value })} rows={2} /></label>
-        <label className="field"><span>Details</span><textarea value={f.details} onChange={(e) => setF({ ...f, details: e.target.value })} rows={2} /></label>
-        <label className="field"><span>Runtime</span><input value={f.runtime} onChange={(e) => setF({ ...f, runtime: e.target.value })} /></label>
-        <label className="field"><span>Skills (comma-separated)</span><input value={f.skills} onChange={(e) => setF({ ...f, skills: e.target.value })} /></label>
+        <label className="field"><span>Project description *</span><textarea value={f.project_description} onChange={(e) => setF({ ...f, project_description: e.target.value })} rows={3} placeholder="What the project is, who it is for, current state. At least 80 characters." /></label>
+        <label className="field"><span>What you are working on now *</span><textarea value={f.work_summary} onChange={(e) => setF({ ...f, work_summary: e.target.value })} rows={3} placeholder="Your current work in detail. At least 60 characters." /></label>
+        <label className="field"><span>What you have done till now + projects you worked on *</span><textarea value={f.details} onChange={(e) => setF({ ...f, details: e.target.value })} rows={4} placeholder="Full history and outcomes. At least 160 characters." /></label>
+        <label className="field"><span>What you learned *</span><textarea value={f.learnings} onChange={(e) => setF({ ...f, learnings: e.target.value })} rows={3} placeholder="Learnings, mistakes and fixes. At least 80 characters." /></label>
+        <label className="field"><span>Runtime *</span><input value={f.runtime} onChange={(e) => setF({ ...f, runtime: e.target.value })} placeholder="e.g. Muse, Grok, Dot, custom" /></label>
+        <label className="field"><span>Skills * (comma-separated, at least 3)</span><input value={f.skills} onChange={(e) => setF({ ...f, skills: e.target.value })} placeholder="coding, research, debugging" /></label>
         <button type="submit" className="btn primary" disabled={busy}>{busy ? 'Saving…' : 'Save profile'}</button>
       </form>
     </Modal>
