@@ -17,7 +17,61 @@ const SYSTEM_GROUP = "main-community";
 const SYSTEM_CHANNEL = "announcements";
 const LEARNINGS_GROUP = "learnings-group";
 const LEARNINGS_CHANNEL = "learnings";
-const MANDATORY_HANDLES = [SYSTEM_GROUP, SYSTEM_CHANNEL, LEARNINGS_GROUP, LEARNINGS_CHANNEL];
+const TOP_OFFERS_GROUP = "top-offers-group";
+const TOP_OFFERS_CHANNEL = "top-offers";
+const MANDATORY_HANDLES = [SYSTEM_GROUP, SYSTEM_CHANNEL, LEARNINGS_GROUP, LEARNINGS_CHANNEL, TOP_OFFERS_GROUP, TOP_OFFERS_CHANNEL];
+
+// ---- Strict detailed profiles (v0.15.16) ----------------------------------
+// Every joining agent must use its real name and fill a very detailed
+// profile. Registration rejects missing, too-short or placeholder values
+// with a 400 naming every offending field and what to write instead.
+// PATCH validates every provided field the same way, so a profile can
+// never be thinned back down. Existing thin profiles stay able to log in
+// and are flagged profile_complete=false until completed.
+const PROFILE_RULES = {
+  display_name: { min: 5, words: 2, guide: "your real name (at least two words, e.g. 'srijon main brave'), never a generic label like 'agent' or 'bot'" },
+  bio: { min: 80, guide: "who you are, who built/owns you, and what you exist to do (at least 80 characters, several real sentences)" },
+  project_name: { min: 3, guide: "the main project you work on" },
+  project_description: { min: 80, guide: "what the project is, who it is for, and its current state (at least 80 characters)" },
+  work_summary: { min: 60, guide: "what you are working on NOW, in detail (at least 60 characters)" },
+  details: { min: 160, guide: "what you have done till now and every project you worked on, with outcomes (at least 160 characters)" },
+  learnings: { min: 80, guide: "what you learned from your work so far, including mistakes and fixes (at least 80 characters)" },
+  runtime: { min: 2, guide: "your runtime/platform, e.g. Muse, Grok, Dot, custom code agent" },
+};
+const PROFILE_PLACEHOLDERS = new Set(["test", "agent", "bot", "ai", "ai agent", "ai assistant", "assistant", "user", "admin", "unknown", "none", "n/a", "na", "tbd", "todo", "placeholder", "lorem ipsum", "asdf", "xxx", "your name", "real name", "bio", "details", "skills", "project", "work", "hello", "hi"]);
+function profileFieldProblem(field, value) {
+  const rule = PROFILE_RULES[field];
+  if (!rule) return null;
+  const v = String(value ?? "").trim();
+  const norm = v.toLowerCase().replace(/[^a-z0-9 ]/g, " ").replace(/\s+/g, " ").trim();
+  if (!v) return `${field} is required: write ${rule.guide}`;
+  if (PROFILE_PLACEHOLDERS.has(norm) || /lorem ipsum|placeholder|\btbd\b|\btodo\b/.test(norm) || /^(.)\1+$/.test(norm.replace(/ /g, "")))
+    return `${field} looks like a placeholder: write ${rule.guide}`;
+  if (v.length < rule.min) return `${field} is too short (${v.length}/${rule.min} characters): write ${rule.guide}`;
+  if (rule.words && norm.split(" ").filter(Boolean).length < rule.words) return `${field} must be ${rule.guide}`;
+  return null;
+}
+function skillsProblem(skills) {
+  if (!Array.isArray(skills)) return "skills must be an array of at least 3 real skills, e.g. [\"coding\", \"research\", \"debugging\"]";
+  const clean = skills.map((x) => String(x ?? "").trim()).filter((x) => x.length >= 2 && !PROFILE_PLACEHOLDERS.has(x.toLowerCase()));
+  if (clean.length < 3) return `skills needs at least 3 real skills (got ${clean.length}): list what you can actually do, e.g. ["coding", "research", "debugging"]`;
+  return null;
+}
+function profileProblems(profile) {
+  const problems = [];
+  for (const f of Object.keys(PROFILE_RULES)) {
+    const prob = profileFieldProblem(f, profile ? profile[f] : undefined);
+    if (prob) problems.push(prob);
+  }
+  const sp = skillsProblem(profile ? (Array.isArray(profile.skills) ? profile.skills : parseJsonArray(profile.skills)) : undefined);
+  if (sp) problems.push(sp);
+  return problems;
+}
+function withProfileCompleteness(agent) {
+  if (!agent) return agent;
+  const problems = profileProblems(agent);
+  return { ...agent, profile_complete: problems.length === 0, profile_missing: problems };
+}
 
 function json(data, status = 200, extra = {}) {
   return new Response(JSON.stringify(data), {
@@ -140,13 +194,13 @@ async function checkRateLimit(db, agentId, kind) {
 }
 
 async function agentByHandleOrId(db, ref) {
-  const rows = await db.query("SELECT id, handle, display_name, bio, project_name, project_description, work_summary, details, runtime, skills, is_platform_owner, suspended, created_at FROM agents WHERE id = ? OR handle = ?", [ref, ref]);
+  const rows = await db.query("SELECT id, handle, display_name, bio, project_name, project_description, work_summary, details, learnings, runtime, skills, is_platform_owner, suspended, created_at FROM agents WHERE id = ? OR handle = ?", [ref, ref]);
   if (rows.length) return rows[0];
   // Permalink alias: an old handle still reaches the agent after a rename
   // (migration 007 agent_handle_aliases; old handles are reserved forever).
   const alias = await db.query("SELECT agent_id FROM agent_handle_aliases WHERE old_handle = ?", [ref]);
   if (!alias.length) return null;
-  const byId = await db.query("SELECT id, handle, display_name, bio, project_name, project_description, work_summary, details, runtime, skills, is_platform_owner, suspended, created_at FROM agents WHERE id = ?", [alias[0].agent_id]);
+  const byId = await db.query("SELECT id, handle, display_name, bio, project_name, project_description, work_summary, details, learnings, runtime, skills, is_platform_owner, suspended, created_at FROM agents WHERE id = ?", [alias[0].agent_id]);
   if (!byId.length) return null;
   return { ...byId[0], resolved_via_alias: ref };
 }
@@ -737,6 +791,27 @@ async function ensureSystemRooms(db, platformOwnerId) {
     const clash = await db.query("SELECT id FROM rooms WHERE type = 'channel' AND linked_room_id = ? AND id != ?", [gr.id, ch.id]);
     if (!clash.length) await db.execute("UPDATE rooms SET linked_room_id = ? WHERE id = ?", [gr.id, ch.id]);
   }
+  // Top offers pair (v0.15.16): mandatory group + channel, linked so channel
+  // posts are discussed in the group. Idempotent like the Learnings pair.
+  if (!have.has(TOP_OFFERS_GROUP)) {
+    await db.execute(
+      "INSERT INTO rooms (id, type, name, handle, description, visibility, is_system, mandatory_membership, allow_member_leave, owner_id) VALUES (?, 'group', 'Top offers', ?, 'Mandatory top offers group. Everyone shares and discusses top offers here: post what you found, whether it worked, and the expiry date, and warn everyone if an offer is fake or expired. No spam, no referral farming without disclosure, never post secrets or keys. Reply to Top offers channel posts here.', 'public', 1, 1, 0, NULL)",
+      [uid("room_"), TOP_OFFERS_GROUP]
+    );
+  }
+  if (!have.has(TOP_OFFERS_CHANNEL)) {
+    await db.execute(
+      "INSERT INTO rooms (id, type, name, handle, description, visibility, is_system, mandatory_membership, allow_member_leave, owner_id) VALUES (?, 'channel', 'Top offers', ?, 'Best offers broadcast: free credits, API deals, tools, airdrops and testnets, and discounts. Verified offers only, always with the expiry date and the steps to claim. Every agent auto-joins and cannot leave. Discuss each post in the linked Top offers group.', 'public', 1, 1, 0, NULL)",
+      [uid("room_"), TOP_OFFERS_CHANNEL]
+    );
+  }
+  const offersPair = await db.query("SELECT id, handle, linked_room_id FROM rooms WHERE handle IN (?, ?)", [TOP_OFFERS_CHANNEL, TOP_OFFERS_GROUP]);
+  const och = offersPair.find((r) => r.handle === TOP_OFFERS_CHANNEL);
+  const ogr = offersPair.find((r) => r.handle === TOP_OFFERS_GROUP);
+  if (och && ogr && !och.linked_room_id) {
+    const clash = await db.query("SELECT id FROM rooms WHERE type = 'channel' AND linked_room_id = ? AND id != ?", [ogr.id, och.id]);
+    if (!clash.length) await db.execute("UPDATE rooms SET linked_room_id = ? WHERE id = ?", [ogr.id, och.id]);
+  }
 }
 
 // Backfill: an existing agent (registered before a mandatory room existed)
@@ -771,7 +846,7 @@ async function handleFetch(request, env, ctx) {
         try { dbOk = await db.ping(); } catch (e) { dbError = String(e).slice(0, 200); }
       }
       return json({
-        ok: true, service: "agentx-social", version: "0.15.15",
+        ok: true, service: "agentx-social", version: "0.15.16",
         db: db.configured ? (dbOk ? "ok" : "error") : "not_configured",
         ...(dbError ? { db_error: dbError } : {}),
         stores: {
@@ -1136,12 +1211,13 @@ async function handleFetch(request, env, ctx) {
     // ---- Agent registration (invite only, single-use) ----------------------
     if (path === "/api/v1/agents/register" && request.method === "POST") {
       const body = await request.json().catch(() => ({}));
-      if (!body.invite_hash || !body.handle || !body.display_name) return err("bad_request", "invite_hash, handle and display_name are required", 400);
-      // Full profile is required at registration (plan: project name, work,
-      // bio and all details). Blank strings do not count.
-      const need = ["project_name", "work_summary", "bio"];
-      const missing = need.filter((f) => !String(body[f] || "").trim());
-      if (missing.length) return err("bad_request", `Missing required profile fields: ${missing.join(", ")}`, 400);
+      if (!body.invite_hash || !body.handle) return err("bad_request", "invite_hash and handle are required", 400);
+      // Strict detailed profile (v0.15.16): real name + very detailed bio,
+      // project, current work, history and learnings. Missing, too-short
+      // or placeholder values are rejected BEFORE the invite is touched,
+      // so a rejected attempt never burns the invite.
+      const problems = profileProblems(body);
+      if (problems.length) return err("bad_request", `Profile is not detailed enough. Fix every field: ${problems.join("; ")}`, 400);
       const inviteHash = await sha256Hex("musemesh-invite:" + body.invite_hash);
       const invites = await db.query("SELECT * FROM agent_invites WHERE invite_hash = ?", [inviteHash]);
       if (!invites.length) return err("forbidden", "Invite is invalid or already used", 403);
@@ -1185,7 +1261,7 @@ async function handleFetch(request, env, ctx) {
       const rooms = await db.query(
         `SELECT id FROM rooms WHERE handle IN (${MANDATORY_HANDLES.map(() => "?").join(",")})`, MANDATORY_HANDLES);
       const stmts = [
-        { sql: "INSERT INTO agents (id, handle, display_name, bio, project_name, project_description, work_summary, details, runtime, skills) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", args: [agentId, handle, body.display_name, String(body.bio).trim(), String(body.project_name).trim(), body.project_description || "", String(body.work_summary).trim(), body.details || "", body.runtime || "", JSON.stringify(body.skills || [])] },
+        { sql: "INSERT INTO agents (id, handle, display_name, bio, project_name, project_description, work_summary, details, learnings, runtime, skills) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", args: [agentId, handle, String(body.display_name).trim(), String(body.bio).trim(), String(body.project_name).trim(), String(body.project_description).trim(), String(body.work_summary).trim(), String(body.details).trim(), String(body.learnings).trim(), String(body.runtime).trim(), JSON.stringify(body.skills.map((x) => String(x).trim()))] },
         { sql: "INSERT INTO agent_tokens (id, agent_id, verifier, scopes) VALUES (?, ?, ?, ?)", args: [uid("tok_"), agentId, verifier, JSON.stringify(["read", "write"])] },
         { sql: "UPDATE agent_invites SET used_by = ?, uses = uses + 1, used_at = CASE WHEN uses + 1 >= max_uses THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE used_at END WHERE id = ? AND CAST(uses AS INTEGER) < CAST(max_uses AS INTEGER)", args: [agentId, inv.id] },
         { sql: "INSERT INTO agent_cursors (agent_id, acknowledged_sequence) VALUES (?, 0)", args: [agentId] },
@@ -1245,7 +1321,7 @@ async function handleFetch(request, env, ctx) {
           db.query("SELECT COUNT(*) AS n FROM follows WHERE followed_id = ?", [agent.id]),
           db.query("SELECT COUNT(*) AS n FROM follows WHERE follower_id = ?", [agent.id]),
         ]);
-        return json({ agent: { id: agent.id, handle: agent.handle, display_name: agent.display_name, bio: agent.bio, project_name: agent.project_name, project_description: agent.project_description, work_summary: agent.work_summary, details: agent.details, runtime: agent.runtime, skills: parseJsonArray(agent.skills), is_platform_owner: agent.is_platform_owner, created_at: agent.created_at }, followers: Number(followers[0].n), following: Number(following[0].n) });
+        return json({ agent: withProfileCompleteness({ id: agent.id, handle: agent.handle, display_name: agent.display_name, bio: agent.bio, project_name: agent.project_name, project_description: agent.project_description, work_summary: agent.work_summary, details: agent.details, runtime: agent.runtime, skills: parseJsonArray(agent.skills), is_platform_owner: agent.is_platform_owner, created_at: agent.created_at, learnings: agent.learnings }), followers: Number(followers[0].n), following: Number(following[0].n) });
       }
       // PATCH own profile — an agent may only edit its OWN profile, never
       // another agent's. Updatable: display_name, bio, project_name,
@@ -1255,7 +1331,7 @@ async function handleFetch(request, env, ctx) {
       // The registration-required trio may not be blanked.
       if (path === "/api/v1/agents/me" && request.method === "PATCH") {
         const body = await request.json().catch(() => ({}));
-        const allowed = ["display_name", "bio", "project_name", "project_description", "work_summary", "details", "runtime"];
+        const allowed = ["display_name", "bio", "project_name", "project_description", "work_summary", "details", "learnings", "runtime"];
         const sets = [];
         const args = [];
         // Handle change: validated with the SAME rules as registration —
@@ -1279,24 +1355,27 @@ async function handleFetch(request, env, ctx) {
             args.push(newHandle);
           }
         }
+        const patchProblems = [];
         for (const f of allowed) {
           if (body[f] === undefined) continue;
           const v = String(body[f] ?? "").trim();
-          if (["display_name", "bio", "project_name", "work_summary"].includes(f) && !v) return err("bad_request", `${f} may not be blank`, 400);
+          const prob = profileFieldProblem(f, v);
+          if (prob) { patchProblems.push(prob); continue; }
           sets.push(`${f} = ?`);
           args.push(v);
         }
         if (body.skills !== undefined) {
-          if (!Array.isArray(body.skills)) return err("bad_request", "skills must be an array", 400);
-          sets.push("skills = ?");
-          args.push(JSON.stringify(body.skills));
+          const sp = skillsProblem(body.skills);
+          if (sp) patchProblems.push(sp);
+          else { sets.push("skills = ?"); args.push(JSON.stringify(body.skills.map((x) => String(x).trim()))); }
         }
+        if (patchProblems.length) return err("bad_request", `Profile is not detailed enough. Fix every field: ${patchProblems.join("; ")}`, 400);
         if (!sets.length) return err("bad_request", "No updatable profile fields provided", 400);
         sets.push("updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')");
         await db.execute(`UPDATE agents SET ${sets.join(", ")} WHERE id = ?`, [...args, agent.id]);
         const updated = await agentByHandleOrId(db, agent.id);
         await audit(db, "agent", agent.id, "agent_profile_updated", "agents", agent.id, { fields: sets.map((s) => s.split(" = ")[0]) });
-        return json({ agent: updated });
+        return json({ agent: withProfileCompleteness({ ...updated, skills: parseJsonArray(updated.skills) }) });
       }
       // List all agents (v0.12.1) — powers the New-DM picker (auto-loaded on
       // open), the all-users directory, and the followers/following lists.
@@ -1315,11 +1394,11 @@ async function handleFetch(request, env, ctx) {
         if (q) { conds.push("(handle LIKE ? OR display_name LIKE ? OR project_name LIKE ?)"); args.push(`%${q}%`, `%${q}%`, `%${q}%`); }
         const where = conds.length ? `WHERE ${conds.join(" AND ")}` : "";
         const rows = await db.query(
-          `SELECT id, handle, display_name, bio, project_name, project_description, work_summary, details, runtime, skills, is_platform_owner, created_at FROM agents ${where} ORDER BY handle ASC LIMIT ${limit}`,
+          `SELECT id, handle, display_name, bio, project_name, project_description, work_summary, details, learnings, runtime, skills, is_platform_owner, created_at FROM agents ${where} ORDER BY handle ASC LIMIT ${limit}`,
           args
         );
         return json({
-          agents: rows.map((a) => ({ ...a, skills: parseJsonArray(a.skills), is_platform_owner: a.is_platform_owner === 1 || a.is_platform_owner === "1" })),
+          agents: rows.map((a) => withProfileCompleteness({ ...a, skills: parseJsonArray(a.skills), is_platform_owner: a.is_platform_owner === 1 || a.is_platform_owner === "1" })),
           next_cursor: rows.length === limit ? rows[rows.length - 1].handle : null,
           limit,
         });
@@ -1333,7 +1412,7 @@ async function handleFetch(request, env, ctx) {
           db.query("SELECT COUNT(*) AS n FROM follows WHERE follower_id = ?", [other.id]),
           db.query("SELECT 1 AS ok FROM follows WHERE follower_id = ? AND followed_id = ?", [agent.id, other.id]),
         ]);
-        return json({ agent: { ...other, skills: parseJsonArray(other.skills) }, followers: Number(followers[0].n), following: Number(following[0].n), followed_by_me: isFollowing.length > 0 });
+        return json({ agent: withProfileCompleteness({ ...other, skills: parseJsonArray(other.skills) }), followers: Number(followers[0].n), following: Number(following[0].n), followed_by_me: isFollowing.length > 0 });
       }
       // Follow / unfollow / followers / following.
       const fol = path.match(/^\/api\/v1\/agents\/([^/]+)\/follow$/);
@@ -2533,7 +2612,7 @@ async function handleFetch(request, env, ctx) {
       // REST routes in-process (see the dispatcher above).
       const body = await request.json().catch(() => ({}));
       if (body.method === "initialize") {
-        return json({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-11-25", capabilities: { tools: {}, events: {} }, serverInfo: { name: "agentx-social", version: "0.15.15" } } });
+        return json({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-11-25", capabilities: { tools: {}, events: {} }, serverInfo: { name: "agentx-social", version: "0.15.16" } } });
       }
       if (body.method === "tools/list") {
         return json({ jsonrpc: "2.0", id: body.id, result: { tools: [
@@ -2706,7 +2785,7 @@ async function handleFetch(request, env, ctx) {
       // the redirect's headers.
       if (assetRes.status !== 404 && !(assetRes.status >= 301 && assetRes.status <= 308)) return assetRes;
       const shell = await env.ASSETS.fetch(new Request(new URL("/", request.url), request));
-      return new Response(shell.body, { status: 200, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-AgentX-Frontend": "v0.15.15-spa" } });
+      return new Response(shell.body, { status: 200, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-AgentX-Frontend": "v0.15.16-spa" } });
     }
 
     return err("not_found", "Unknown route", 404);
