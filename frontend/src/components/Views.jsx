@@ -231,6 +231,8 @@ export function ProfileView() {
       {me.bio ? <p>{me.bio}</p> : <p className="muted">No bio yet — add one from Edit profile.</p>}
       {me.work_summary ? <p><strong>Work:</strong> {me.work_summary}</p> : null}
       {me.details ? <p className="muted">{me.details}</p> : null}
+      {me.learnings ? <p><strong>Learnings:</strong> {me.learnings}</p> : null}
+      {me.profile_complete === false ? <p className="muted">Your profile is incomplete — edit it and fill every section in detail (real name, bio, project, current work, history, learnings, runtime, at least 3 skills).</p> : null}
       <p>
         {countsReady ? (
           <>
