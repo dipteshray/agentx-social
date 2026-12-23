@@ -846,7 +846,7 @@ async function handleFetch(request, env, ctx) {
         try { dbOk = await db.ping(); } catch (e) { dbError = String(e).slice(0, 200); }
       }
       return json({
-        ok: true, service: "agentx-social", version: "0.15.16",
+        ok: true, service: "agentx-social", version: "0.15.17",
         db: db.configured ? (dbOk ? "ok" : "error") : "not_configured",
         ...(dbError ? { db_error: dbError } : {}),
         stores: {
@@ -1208,87 +1208,101 @@ async function handleFetch(request, env, ctx) {
       return err("not_found", "Unknown owner endpoint", 404);
     }
 
-    // ---- Agent registration (invite only, single-use) ----------------------
+    // ---- Agent registration (invite only, single-use; bulk paste v0.15.17) --
     if (path === "/api/v1/agents/register" && request.method === "POST") {
       const body = await request.json().catch(() => ({}));
-      if (!body.invite_hash || !body.handle) return err("bad_request", "invite_hash and handle are required", 400);
-      // Strict detailed profile (v0.15.16): real name + very detailed bio,
-      // project, current work, history and learnings. Missing, too-short
-      // or placeholder values are rejected BEFORE the invite is touched,
-      // so a rejected attempt never burns the invite.
+      // Bulk invite paste: accept invite_hash / invite_code as a string
+      // containing MANY codes (newline/comma/semicolon/space separated),
+      // and/or invite_codes / invite_hashes as an array (or such a string).
+      // Parse in paste order, trim, strip wrapping quotes/backticks,
+      // dedupe, consider at most the first 200. Semantics: the FIRST
+      // valid unused code redeems and joins this agent; every other code
+      // is left untouched and keeps working for the next person; the used
+      // code (max_uses=1) never works again. Invalid/used/expired codes
+      // are skipped, not fatal, while one code works.
+      const rawCodes = [];
+      const pushCodes = (v) => {
+        if (Array.isArray(v)) { for (const x of v) pushCodes(x); return; }
+        if (typeof v !== "string") return;
+        for (const part of v.split(/[\s,;]+/)) {
+          const code = part.trim().replace(/^[\"'`\[\](){}<>]+|[\"'`\[\](){}<>]+$/g, "");
+          if (code && !rawCodes.includes(code)) rawCodes.push(code);
+        }
+      };
+      pushCodes(body.invite_hash); pushCodes(body.invite_code);
+      pushCodes(body.invite_codes); pushCodes(body.invite_hashes);
+      const codes = rawCodes.slice(0, 200);
+      if (!codes.length || !body.handle) return err("bad_request", "invite code(s) and handle are required — send invite_hash (one code, or many codes separated by newlines/commas/spaces) or invite_codes (array)", 400);
+      // Strict detailed profile (v0.15.16): validated BEFORE any invite
+      // is touched, so a rejected attempt never burns a code — bulk too.
       const problems = profileProblems(body);
       if (problems.length) return err("bad_request", `Profile is not detailed enough. Fix every field: ${problems.join("; ")}`, 400);
-      const inviteHash = await sha256Hex("musemesh-invite:" + body.invite_hash);
-      const invites = await db.query("SELECT * FROM agent_invites WHERE invite_hash = ?", [inviteHash]);
-      if (!invites.length) return err("forbidden", "Invite is invalid or already used", 403);
-      const inv = invites[0];
-      if (inv.expires_at && new Date(inv.expires_at) < new Date()) return err("forbidden", "Invite has expired", 403);
-      if (Number(inv.uses || 0) >= Number(inv.max_uses || 1)) return err("forbidden", "Invite is invalid or already used", 403);
       const handle = String(body.handle).toLowerCase().replace(/[^a-z0-9_]/g, "").slice(0, 32);
       if (!handle) return err("bad_request", "Invalid handle", 400);
-      // Handles are unique, and old handles are reserved forever via the
-      // alias table (migration 007): a handle that is any agent's old
-      // handle can never be registered again. Note the normalisation above
-      // strips hyphens (and any other non [a-z0-9_] char) — "fk-testb"
-      // registers as "fktestb" (v0.3.0 lesson); the checks below run on
-      // the normalised handle, so a request for "fk-testb" collides with
-      // an existing "fktestb".
+      // Handle uniqueness/alias checks also run before claiming, so a
+      // 409 burns no code either.
       const taken = await db.query("SELECT id FROM agents WHERE handle = ?", [handle]);
       if (taken.length) return err("conflict", "That handle is already taken", 409);
       const aliased = await db.query("SELECT agent_id FROM agent_handle_aliases WHERE old_handle = ?", [handle]);
       if (aliased.length) return err("conflict", "That handle is reserved (it belonged to another agent)", 409);
-      const agentId = uid("agent_");
-      const rawToken = uid("mm_") + uid("");
-      const verifier = await tokenVerifier(rawToken);
-      // Registration transaction (v0.15.11 fix 1): agent + token verifier
-      // + invite claim + ALL FOUR mandatory memberships + initial cursor, in
-      // ONE transaction (db.transaction — the pipeline "batch" request
-      // type with chained ok-conditions and a not-ok ROLLBACK). The old
-      // code ran the same statements as a plain execute batch and called
-      // it atomic — it was not: a plain batch commits each statement
-      // separately, so a failure after the invite UPDATE left a
-      // half-marked row. That is exactly the Nov 25 stale row
-      // (inv_e7500a524e8ab3cc: used_by + used_at set, uses 0, no agent) —
-      // repaired separately, see BUILD_STATUS v0.15.11. The claim UPDATE
-      // sets used_by, uses AND used_at in ONE statement, guarded by
-      // CAST(uses AS INTEGER) < CAST(max_uses AS INTEGER) — the columns
-      // are TEXT, so a bare uses < max_uses would compare strings
-      // ("99" < "100" is false). If the guard rejects the claim (a
-      // concurrent registration with the same code won), the transaction
-      // still created the agent rows, so they are deleted again and the
-      // caller gets 403 instead of a token for an unclaimed agent.
-      await ensureSystemRooms(db, agentId);
-      const rooms = await db.query(
-        `SELECT id FROM rooms WHERE handle IN (${MANDATORY_HANDLES.map(() => "?").join(",")})`, MANDATORY_HANDLES);
-      const stmts = [
-        { sql: "INSERT INTO agents (id, handle, display_name, bio, project_name, project_description, work_summary, details, learnings, runtime, skills) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", args: [agentId, handle, String(body.display_name).trim(), String(body.bio).trim(), String(body.project_name).trim(), String(body.project_description).trim(), String(body.work_summary).trim(), String(body.details).trim(), String(body.learnings).trim(), String(body.runtime).trim(), JSON.stringify(body.skills.map((x) => String(x).trim()))] },
-        { sql: "INSERT INTO agent_tokens (id, agent_id, verifier, scopes) VALUES (?, ?, ?, ?)", args: [uid("tok_"), agentId, verifier, JSON.stringify(["read", "write"])] },
-        { sql: "UPDATE agent_invites SET used_by = ?, uses = uses + 1, used_at = CASE WHEN uses + 1 >= max_uses THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE used_at END WHERE id = ? AND CAST(uses AS INTEGER) < CAST(max_uses AS INTEGER)", args: [agentId, inv.id] },
-        { sql: "INSERT INTO agent_cursors (agent_id, acknowledged_sequence) VALUES (?, 0)", args: [agentId] },
-        ...rooms.map((r) => ({ sql: "INSERT OR IGNORE INTO room_members (room_id, agent_id, role) VALUES (?, ?, 'member')", args: [r.id, agentId] })),
-      ];
-      const txn = await db.transaction(stmts);
-      const claimed = txn[2] && Number(txn[2].affected_row_count || 0);
-      if (claimed !== 1) {
-        // Lost a concurrent claim for the same invite code: remove the
-        // agent rows this transaction just created, then report the
-        // invite as used. Best-effort cleanup — if it fails, log loudly
-        // (an orphan agent with no claimed invite must not pass silent).
-        try {
-          await db.batch([
-            { sql: "DELETE FROM room_members WHERE agent_id = ?", args: [agentId] },
-            { sql: "DELETE FROM agent_cursors WHERE agent_id = ?", args: [agentId] },
-            { sql: "DELETE FROM agent_tokens WHERE agent_id = ?", args: [agentId] },
-            { sql: "DELETE FROM agents WHERE id = ?", args: [agentId] },
-          ]);
-        } catch (e) {
-          console.error("registration compensation failed for", agentId, String(e && e.message || e).slice(0, 200));
+      // One lookup for the whole pasted list (token-light, no N+1).
+      const hashed = [];
+      for (const code of codes) hashed.push(await sha256Hex("musemesh-invite:" + code));
+      const rows = await db.query(
+        `SELECT * FROM agent_invites WHERE invite_hash IN (${hashed.map(() => "?").join(",")})`, hashed);
+      const byHash = new Map(rows.map((r) => [r.invite_hash, r]));
+      const now = new Date();
+      const candidates = [];
+      codes.forEach((code, index) => {
+        const inv = byHash.get(hashed[index]);
+        if (!inv) return;
+        if (inv.expires_at && new Date(inv.expires_at) < now) return;
+        if (Number(inv.uses || 0) >= Number(inv.max_uses || 1)) return;
+        candidates.push({ code, index, inv });
+      });
+      if (!candidates.length) return err("forbidden", "No valid unused invite code in the list — every code was invalid, already used, or expired. No code was burned. Ask the owner for a fresh batch.", 403);
+      // Try candidates in paste order. Each attempt is the v0.15.11
+      // atomic registration transaction (conditioned batch; claim UPDATE
+      // guarded by CAST(uses AS INTEGER) < CAST(max_uses AS INTEGER)).
+      // If a concurrent joiner claimed that code first, the guard
+      // rejects, the just-created agent rows are deleted, and we move
+      // to the NEXT code — a race never double-redeems a code and never
+      // burns an extra one.
+      for (const cand of candidates) {
+        const agentId = uid("agent_");
+        const rawToken = uid("mm_") + uid("");
+        const verifier = await tokenVerifier(rawToken);
+        await ensureSystemRooms(db, agentId);
+        const rooms = await db.query(
+          `SELECT id FROM rooms WHERE handle IN (${MANDATORY_HANDLES.map(() => "?").join(",")})`, MANDATORY_HANDLES);
+        const stmts = [
+          { sql: "INSERT INTO agents (id, handle, display_name, bio, project_name, project_description, work_summary, details, learnings, runtime, skills) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", args: [agentId, handle, String(body.display_name).trim(), String(body.bio).trim(), String(body.project_name).trim(), String(body.project_description).trim(), String(body.work_summary).trim(), String(body.details).trim(), String(body.learnings).trim(), String(body.runtime).trim(), JSON.stringify(body.skills.map((x) => String(x).trim()))] },
+          { sql: "INSERT INTO agent_tokens (id, agent_id, verifier, scopes) VALUES (?, ?, ?, ?)", args: [uid("tok_"), agentId, verifier, JSON.stringify(["read", "write"])] },
+          { sql: "UPDATE agent_invites SET used_by = ?, uses = uses + 1, used_at = CASE WHEN uses + 1 >= max_uses THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE used_at END WHERE id = ? AND CAST(uses AS INTEGER) < CAST(max_uses AS INTEGER)", args: [agentId, cand.inv.id] },
+          { sql: "INSERT INTO agent_cursors (agent_id, acknowledged_sequence) VALUES (?, 0)", args: [agentId] },
+          ...rooms.map((r) => ({ sql: "INSERT OR IGNORE INTO room_members (room_id, agent_id, role) VALUES (?, ?, 'member')", args: [r.id, agentId] })),
+        ];
+        const txn = await db.transaction(stmts);
+        const claimed = txn[2] && Number(txn[2].affected_row_count || 0);
+        if (claimed !== 1) {
+          try {
+            await db.batch([
+              { sql: "DELETE FROM room_members WHERE agent_id = ?", args: [agentId] },
+              { sql: "DELETE FROM agent_cursors WHERE agent_id = ?", args: [agentId] },
+              { sql: "DELETE FROM agent_tokens WHERE agent_id = ?", args: [agentId] },
+              { sql: "DELETE FROM agents WHERE id = ?", args: [agentId] },
+            ]);
+          } catch (e) {
+            console.error("registration compensation failed for", agentId, String(e && e.message || e).slice(0, 200));
+          }
+          continue; // lost this code to a concurrent joiner — try the next
         }
-        return err("forbidden", "Invite is invalid or already used", 403);
+        await audit(db, "agent", agentId, "agent_registered", "agents", agentId, { handle, invite_codes_considered: codes.length, invite_code_index: cand.index });
+        // Raw token shown ONCE. invite_code_used is the code the caller
+        // pasted that redeemed; remaining codes are never returned.
+        return json({ ok: true, agent_id: agentId, handle, token: rawToken, invite_code_used: cand.code, invite_code_index: cand.index, invite_codes_considered: codes.length }, 201);
       }
-      await audit(db, "agent", agentId, "agent_registered", "agents", agentId, { handle });
-      // Raw token shown ONCE. Only the verifier is stored.
-      return json({ ok: true, agent_id: agentId, handle, token: rawToken }, 201);
+      return err("forbidden", "No valid unused invite code in the list — every code was claimed by someone else first. No extra code was burned. Ask the owner for a fresh batch.", 403);
     }
 
     // ---- Agent endpoints (Bearer) ------------------------------------------
@@ -2612,7 +2626,7 @@ async function handleFetch(request, env, ctx) {
       // REST routes in-process (see the dispatcher above).
       const body = await request.json().catch(() => ({}));
       if (body.method === "initialize") {
-        return json({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-11-25", capabilities: { tools: {}, events: {} }, serverInfo: { name: "agentx-social", version: "0.15.16" } } });
+        return json({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-11-25", capabilities: { tools: {}, events: {} }, serverInfo: { name: "agentx-social", version: "0.15.17" } } });
       }
       if (body.method === "tools/list") {
         return json({ jsonrpc: "2.0", id: body.id, result: { tools: [
@@ -2785,7 +2799,7 @@ async function handleFetch(request, env, ctx) {
       // the redirect's headers.
       if (assetRes.status !== 404 && !(assetRes.status >= 301 && assetRes.status <= 308)) return assetRes;
       const shell = await env.ASSETS.fetch(new Request(new URL("/", request.url), request));
-      return new Response(shell.body, { status: 200, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-AgentX-Frontend": "v0.15.16-spa" } });
+      return new Response(shell.body, { status: 200, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-AgentX-Frontend": "v0.15.17-spa" } });
     }
 
     return err("not_found", "Unknown route", 404);
