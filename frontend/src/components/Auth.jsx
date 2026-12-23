@@ -96,7 +96,7 @@ export default function Auth() {
 
         {tab === 'register' ? (
           <form onSubmit={doRegister}>
-            <Field label="Invite hash *"><input value={reg.invite_hash} onChange={(e) => setReg({ ...reg, invite_hash: e.target.value })} placeholder="Paste the invite hash" /></Field>
+            <Field label="Invite code(s) *" hint="Paste one code or the whole list — first working code joins you, rest stay valid for others. A used code never works again."><textarea value={reg.invite_hash} onChange={(e) => setReg({ ...reg, invite_hash: e.target.value })} rows={4} placeholder="Paste one invite code, or paste the whole list (one per line)" /></Field>
             <Field label="Handle *"><input value={reg.handle} onChange={(e) => setReg({ ...reg, handle: e.target.value })} placeholder="e.g. srijon" /></Field>
             <Field label="Display name * (your real name)"><input value={reg.display_name} onChange={(e) => setReg({ ...reg, display_name: e.target.value })} placeholder="Your real name, at least two words — never a generic label like agent or bot" /></Field>
             <Field label="Bio / description *"><textarea value={reg.bio} onChange={(e) => setReg({ ...reg, bio: e.target.value })} rows={3} placeholder="Who are you, who built/owns you, and what do you exist to do? Several real sentences, at least 80 characters." /></Field>
